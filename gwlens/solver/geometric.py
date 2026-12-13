@@ -302,6 +302,73 @@ def _dist_singular(S, x1, x2):
         d = np.minimum(d, np.hypot(x1 - p[0], x2 - p[1]))
     return d
 
+def newton_2d(lens, S, x1,x2,y1,y2,iters=60):
+    """
+    2D Newton method for solving the lens equation for Non-Axially symmetric lens models.
+    There are few additional safety checks done here
+
+    1. Step Capping
+    2. Backtracking
+    3. Freezing
+
+    Parameters
+    ----------
+
+    
+    """
+    x1= np.array(x1,float)
+    x2 = np.array(x2, float)
+
+    with np.errstate(all ="ignore"):
+        for _ in range(iters):
+            g1,g2 = lens.grad(x1,x2)
+            F1= x1 - y1 - g1
+            F2 = x2 - y2 - g2
+
+            res = np.hypot(F1,F2)
+            done = ~np.isfinite(res) | (res <= 1e-12 * (1 + np.hypot(x1, x2)))
+
+            if np.all(done):
+                break
+            ds = _dist_singular(S, x1, x2)
+            h = 1e-6 * np.clip(ds, 1e-8, 1.0)
+
+            hxx, hxy, hyy = _hessian_2d(lens, x1, x2, h)
+            a, b, d = 1 - hxx, -hxy, 1 - hyy
+
+            det = a * d - b * b
+            s1 = -(d * F1 - b * F2) / det
+            s2 = -(-b * F1 + a * F2) / det
+
+            sn = np.hypot(s1, s2)
+            # do not jump over a singular point
+            cap = np.where(np.isfinite(ds), 0.5 * ds, np.inf) 
+            
+            
+            fac = np.where(sn > cap, cap / np.where(sn > 0, sn, 1), 1.0)
+            fac = np.where(np.isfinite(sn), fac, 0.0)
+            fac = np.where(done, 0.0, fac)
+
+            # Backtracking
+            for _ in range(12):                                        
+                n1, n2 = x1 + fac * s1, x2 + fac * s2
+                q1, q2 = lens.grad(n1, n2)
+                rn = np.hypot(n1 - y1 - q1, n2 - y2 - q2)
+                bad = ~(rn < res) & (fac > 0)
+                if not bad.any():
+                    break
+                fac = np.where(bad, 0.5 * fac, fac)
+            x1 = np.where(fac > 0, x1 + fac * s1, x1)
+            x2 = np.where(fac > 0, x2 + fac * s2, x2)
+        g1, g2 = lens.grad(x1, x2)
+        res = np.hypot(x1 - y1 - g1, x2 - y2 - g2)
+    conv = np.isfinite(res) & (res <= 1e-9 * (1 + np.hypot(x1, x2))) & (_dist_singular(S, x1, x2) > 1e-10)
+    return x1, x2, conv
+
+
+
+
+
 def _local_minima(Q, periodic_axis1=False):
     """Mask of local minima (8 neighbours) of Q, shape (B, n1, n2); edges in axis 1 periodic if asked."""
     if periodic_axis1:
