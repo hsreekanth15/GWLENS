@@ -215,6 +215,109 @@ class Images:
         return dict(x=self.x[k], T=self.T[k], mu=self.mu[k], n=self.n[k], type=typ)
 
 
+def _d2psi_1d(lens, r, h=1e-5):
+    """
+    Second derivative of the potential using central difference
+
+    Parameters
+    ----------
+    lens : object
+        Axisymmetric lens potential (a ``solver1d`` potential). It must have a
+        method ``dpsi(r)`` that returns psi'(r) and accepts NumPy arrays.
+    r : float or array_like
+        Radius or radii where the derivative is computed. Must be nonzero.
+    h : float, optional
+        Relative step size: the absolute step is ``r * h``. Default is 1e-5.
+
+    Returns
+    -------
+    float or ndarray
+        psi''(r), with the same shape as `r`.
+
+    See Also
+    --------
+    _images_1d : Uses this to compute the radial eigenvalue
+        lambda_r = 1 - psi''(r) of the lens-map Jacobian at each image.
+
+    Notes
+    -----
+    Returns NaN or inf at r = 0 (division by zero), and is inaccurate where
+    psi' is not smooth on the scale ``r * h``, such as at a kink of the
+    potential.
+    """
+    return (lens.dpsi(r * (1 + h)) - lens.dpsi(r * (1 - h))) / (2 * r * h)
+
+def _images_1d(lens,ys,n_grid=1500,r_min=1e-9):
+    """
+    
+    """
+    ys = np.abs(np.asarray(ys,dtype=float)).ravel()
+    ymax = float(ys.max()) if ys.size else 0.0
+
+    r_max = 10.0*(1.0 +  ymax)
+
+    for _ in range(6):
+        r = np.geomspace(r_min,r_max,n_grid)
+        with np.errstate(all="ignore"):
+            g = r - lens.dpsi(r)
+
+        if np.isfinite(g[-1]) and g[-1] > ymax and g[-1] > g[-2]:
+            break
+        r_max =* 10.0
+    else:
+        warnings.warn("geometric: r - psi'(r) does not exceed y at large r (an external convergence >= 1?); "
+                      "images beyond r = %.3g are not searched" % r_max)
+    g = np.where(np.isfinite(g), g, np.nan)
+
+    I, X, Tl, MU, NM = [], [], [], [], []
+    step = max(1,2000000 // n_grid)
+
+    for side in (1.0,-1.0):
+        for a in range(0, ys.size, step):
+            yc = ys[a:a + step]
 
 
+def _hessian_2d(lens, x1, x2, h):
 
+    """
+    Hessian of psi by central differences of the (complex-step, exact) gradient.
+    The Hessian is computed over the gradient in the lens class in solver2d by using 
+    central difference.
+    
+    """
+    a1, a2 = lens.grad(x1 + h, x2)
+    b1, b2 = lens.grad(x1 - h, x2)
+    c1, c2 = lens.grad(x1, x2 + h)
+    d1, d2 = lens.grad(x1, x2 - h)
+    hxx = (a1 - b1) / (2 * h)
+    hyy = (c2 - d2) / (2 * h)
+    hxy = 0.5 * ((a2 - b2) + (c1 - d1)) / (2 * h)
+    return hxx, hxy, hyy
+
+def _dist_singular(S, x1, x2):
+    if S.shape[0] == 0:
+        return np.full(np.shape(x1), np.inf)
+    d = np.full(np.shape(x1), np.inf)
+    for p in S:
+        d = np.minimum(d, np.hypot(x1 - p[0], x2 - p[1]))
+    return d
+
+def _local_minima(Q, periodic_axis1=False):
+    """Mask of local minima (8 neighbours) of Q, shape (B, n1, n2); edges in axis 1 periodic if asked."""
+    if periodic_axis1:
+        Q = np.concatenate([Q[:, :, -1:], Q, Q[:, :, :1]], axis=2)
+    C = Q[:, 1:-1, 1:-1]
+    m = np.isfinite(C)
+    n1, n2 = Q.shape[1], Q.shape[2]
+    for di in (-1, 0, 1):
+        for dj in (-1, 0, 1):
+            if di or dj:
+                m &= C <= Q[:, 1 + di:n1 - 1 + di, 1 + dj:n2 - 1 + dj]
+    return m
+
+
+def _macro_matrix(lens):
+    if hasattr(lens, "macro_split") and any(t is not None for t in lens._shear_list()):
+        _, k, g1, g2 = lens.macro_split()
+        return np.array([[1 - k - g1, -g2], [-g2, 1 - k + g1]])
+    return np.eye(2)
