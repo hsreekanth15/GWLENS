@@ -21,6 +21,8 @@ import os
 import sys
 import math
 import configparser
+from pathlib import Path
+import shutil
 import h5py
 from types import SimpleNamespace
 from . import constants
@@ -1271,6 +1273,7 @@ def main(argv=None):
     output_dir = tdfstat_config.get("output_dir", fallback="./output")
     earth_ephem = tdfstat_config.get("earth-ephem", fallback=None)
     sun_ephem   = tdfstat_config.get("sun-ephem",   fallback=None)
+    grid_file   = tdfstat_config.get("grid-file",   fallback=None)
     write_signal = tdfstat_config.getboolean("write_signal", fallback=False)
     lensing = tdfstat_config.getboolean("lensing", fallback=False)
     maskfile = tdfstat_config.get("maskfile", fallback=None)
@@ -1282,6 +1285,14 @@ def main(argv=None):
         if not os.path.isfile(path):
             sys.stderr.write(
                 f"WARNING: {label} ephemeris file not found: {path}\n"
+            )
+    for label, path in (("grid.bin", grid_file),):
+        if path is None:
+            sys.stderr.write(f"Error: no grid.bin given in config file.\n")
+            return 1
+        if not os.path.isfile(path):
+            sys.stderr.write(
+                f"WARNING: grid file not found: {path}\n"
             )
 
 
@@ -1372,11 +1383,19 @@ def main(argv=None):
             print(f"Effective ASD: {asd_ef:.6e} ")
             print(f"Noise sigma: {variance:.6e}")
 
+            segment_directory = os.path.join(output_dir,segment_name)
             output_directory = os.path.join(output_dir, segment_name, det)
             print(
                 f"Generating segment {segment_name} for detector {det} "
                 f"at GPS time {gps_time:.0f}"
             )
+
+            try:
+                Path(output_directory).mkdir(parents=True,exist_ok=True)
+                shutil.copy2(grid_file,segment_directory)
+                shutil.copy2(grid_file,output_directory)
+            except OSError as exc:
+                print(f"Error: Copy failed ({exc})", file=sys.stderr)
 
             ephem = generate_ephemeris_segment(gps_time, nod, det, output_directory, N, bandwidth, earth_ephem, sun_ephem)
             if ephem is None:
