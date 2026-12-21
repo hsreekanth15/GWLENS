@@ -27,8 +27,12 @@ from . import constants
 import numpy as np
 from scipy.interpolate import CubicSpline, RectBivariateSpline
 from gwlens.tools.utilities import spline_eval_chunked
-from utils import get_fpo,suggest_bands,get_detector, gps2mjd,sid, get_psd_for_detector, mkdir_p, _SITE_XYZ, get_position,interpolate_psd
+try:                       # datagen imported as part of the gwlens package
+    from .utils import get_fpo,suggest_bands,get_detector, gps2mjd,sid, get_psd_for_detector, mkdir_p, _SITE_XYZ, get_position,interpolate_psd
+except ImportError:        # run directly from its folder
+    from utils import get_fpo,suggest_bands,get_detector, gps2mjd,sid, get_psd_for_detector, mkdir_p, _SITE_XYZ, get_position,interpolate_psd
 from gwlens import microlensing
+from gwlens.solver import lensmodels
 import lal
 import lalpulsar
 try:                       
@@ -637,9 +641,271 @@ class LensingModel:
         )
 
 
+# Lensing computed with the gwlens solvers (no lookup table)
+#
+# For a continuous wave the frequency, hence w, is fixed and only the source position y moves along the
+# microlensing track. F is computed directly with solver1d / solver2d for any lens model registered in
+# gwlens.solver.lensmodels (point, sis, cis, nfw, point_shear, sis_shear, nfw_shear, or your own), on a
+# grid along the track that is refined until a cubic spline through it reproduces F at the midpoints to
+# `track_tolerance`; the samples of every segment are then read off the spline.
+#
+# Track: u = (t - t0) / TE (t in days), and
+#   1D models (parameter y):         y(t) = MicrolensingImpactparameter(t, y0, t0, TE) = sqrt(y0^2 + u^2)
+#   2D models (parameters y1, y2):   y(t) = y0 (-sin a, cos a) + u (cos a, sin a),  a = track_angle [rad]
+# so that the closest approach to the origin of the lens plane (the lens centre; for the *_shear models
+# the point mass / halo at the origin of the macro model) is y0 at t0.
+
+def geometric_mode(value):
+    """[lensing] geometric_optics: None (none / off / empty), "auto", "fixed" or "only"."""
+    if value is None:
+        return None
+    v = str(value).strip().lower()
+    if v in ("", "none", "off", "false", "no"):
+        return None
+    if v in ("auto", "fixed", "only"):
+        return v
+    raise ValueError(f"geometric_optics must be none, auto, fixed or only, not {value!r}")
+
+
+def _smoothstep(t):
+    """C2 step from 0 (t <= 0) to 1 (t >= 1)."""
+    t = np.clip(t, 0.0, 1.0)
+    return t * t * t * (10.0 - 15.0 * t + 6.0 * t * t)
+
+
+class SolverLensingModel:
+    """
+    F(t) along one microlensing track for a lens model of gwlens.solver.lensmodels, evaluated segment by
+    segment like LensingModel (same amplification(offset, count) interface).
+
+    Parameters:
+    -----------
+    model : lensmodels.LensModel
+        The lens model.
+    lens_params : dict
+        Its parameters other than the source position (e.g. rc, kappa_s, k, kappa, gamma1, gamma2).
+    w : float
+        The dimensionless frequency (fixed for a continuous wave).
+    MLz : float
+        The redshifted lens mass [Msun] (passed to models that need it).
+    TE : float
+        The Einstein crossing time in days.
+    t_obs : float
+        The length of the run in days.
+    y0 : float
+        The minimum impact parameter.
+    delta_t : float
+        The sample spacing in seconds.
+    t0 : float, optional
+        The time of closest approach in days from the first sample of the run (default: the middle).
+    track_angle : float, optional
+        Direction of motion in the lens plane [rad] (2D models only).
+    time_origin : None or "first_image", optional
+        Passed to the solvers. None (default): T as it stands, so F keeps the slow change of the arrival
+        time of the images along the track (a physical phase drift of the continuous wave).
+        "first_image": F is measured from the first image at every y (that drift is removed).
+    tol : float, optional
+        Largest |F_spline - F| allowed at the midpoints of the track grid.
+    chunk_size : int, optional
+        Samples per spline evaluation (memory).
+    max_points : int, optional
+        Largest number of points along the track.
+    geometric : None, "auto", "fixed" or "only", optional
+        Geometric optics instead of the wave solvers where it is accurate (gwlens.solver.geometric).
+        None (default): wave optics everywhere. "auto": GO on the stretches of the track where probes of the
+        wave solver agree with it to geometric_tol (decided once, on a grid along the track; wave and GO are
+        blended smoothly at the ends of each stretch so the spline stays smooth). "fixed": GO along the whole
+        track if w >= w_switch, else wave optics. "only": GO everywhere. In "fixed" and "only", the stretches
+        next to a caustic (w x smallest image delay < 10) and without images keep wave optics, blended in the
+        same way.
+    w_switch : float, optional
+        "fixed": the switch frequency. "auto": below it GO is not used.
+    geometric_tol : float, optional
+        Accepted |F_wave - F_GO| / sum_j sqrt|mu_j| (default 1e-3).
+    n_probe : int, optional
+        Initial number of wave-optics probes along the track ("auto").
+    """
+
+    def __init__(self, model, lens_params, w, MLz, TE, t_obs, y0, delta_t, t0=None, track_angle=0.0,
+                 time_origin=None, tol=1e-6, chunk_size=500_000, max_points=2 ** 20,
+                 geometric=None, w_switch=None, geometric_tol=1e-3, n_probe=32):
+        self.model, self.lens_params = model, dict(lens_params)
+        self.w, self.MLz, self.TE, self.t_obs, self.y0 = float(w), MLz, float(TE), float(t_obs), float(y0)
+        self.delta_t = delta_t
+        self.t0 = 0.5 * t_obs if t0 is None else float(t0)
+        self.track_angle = float(track_angle)
+        self.time_origin = time_origin
+        self.tol, self.chunk_size, self.max_points = float(tol), int(chunk_size), int(max_points)
+        self.dim = model.dim
+
+        # the track variable s: y for 1D models (F depends on |y| only), u for 2D models
+        t = np.linspace(0.0, self.t_obs, 4001)
+        s = self._s_of_t(t)
+        pad = 1e-6 * max(np.ptp(s), 1.0)
+        self.s_range = (float(s.min()) - pad, float(s.max()) + pad)
+        if self.dim == 1:
+            self.s_range = (max(self.s_range[0], 0.0), self.s_range[1])
+        self._setup_geometric(geometric, w_switch, geometric_tol, n_probe)
+        self._build_spline()
+
+    #  track geometry
+    def _s_of_t(self, t_days):
+        if self.dim == 1:
+            return np.asarray(microlensing.MicrolensingImpactparameter(t_days, self.y0, self.t0, self.TE),
+                              dtype=np.float64)
+        return (np.asarray(t_days, dtype=np.float64) - self.t0) / self.TE
+
+    def positions(self, s):
+        """Source positions for track values s: y (1D) or (y1, y2) stacked on the last axis (2D)."""
+        s = np.asarray(s, dtype=np.float64)
+        if self.dim == 1:
+            return s
+        a = self.track_angle
+        return np.stack([-self.y0 * np.sin(a) + s * np.cos(a), self.y0 * np.cos(a) + s * np.sin(a)], axis=-1)
+
+    def _F(self, s, geometric=None):
+        kw = {} if geometric is None else dict(geometric=geometric)
+        return self.model.profile(self.w, self.positions(s), MLz=self.MLz, time_origin=self.time_origin,
+                                  **kw, **self.lens_params)
+
+    # ---------------------------------------------------------------- geometric optics
+    def _setup_geometric(self, geometric, w_switch, geometric_tol, n_probe):
+        """
+        Decide once where along the track geometric optics replaces the wave solvers:
+        self.go_mode None (wave everywhere), "only" (GO everywhere) or "auto" with self.go_intervals, the
+        stretches [a, b] of s where it is used (smoothly blended with wave optics at their inner ends).
+        """
+        mode = geometric_mode(geometric)
+        self.go_mode, self.go_intervals, self.go_fraction = None, [], 0.0
+        if mode is None:
+            return
+        if mode == "fixed":
+            if w_switch is None:
+                raise ValueError("geometric_optics = fixed needs w_switch")
+            if self.w < float(w_switch):
+                return
+            s = np.linspace(*self.s_range, 9)          # spot check (warns if GO is off by more than the tolerance)
+            self.model.profile(self.w, self.positions(s), MLz=self.MLz, time_origin=self.time_origin,
+                               geometric="fixed", w_switch=w_switch, geometric_tol=geometric_tol, **self.lens_params)
+            mode = "only"
+        if mode == "auto" and w_switch is not None and self.w < float(w_switch):
+            return
+        # where along the track: 'auto' from probes of the wave solver; 'only' wherever GO is defined and not
+        # next to a caustic (no probes). Wave optics elsewhere, blended smoothly into GO.
+        sg = np.linspace(*self.s_range, 4001)
+        m = np.asarray(self.model.geometric_mask(self.w, self.positions(sg), MLz=self.MLz, geometric=mode,
+                                                 geometric_tol=geometric_tol, n_probe=n_probe,
+                                                 time_origin=self.time_origin, **self.lens_params), bool)
+        self.go_fraction = float(m.mean())
+        if not m.any():
+            return
+        if m.all():
+            self.go_mode, self.go_intervals = "only", [self.s_range]
+            return
+        d = np.diff(np.concatenate([[0], m.astype(int), [0]]))
+        starts, stops = np.nonzero(d == 1)[0], np.nonzero(d == -1)[0] - 1
+        # stretches shorter than 3 % of the track are not worth a blend: wave optics there
+        min_len = int(0.03 * sg.size)
+        self.go_intervals = [(float(sg[a]), float(sg[b])) for a, b in zip(starts, stops) if b - a >= min_len]
+        self.go_mode = "auto" if self.go_intervals else None
+        self._ds_grid = float(sg[1] - sg[0])
+
+    def _go_weight(self, s):
+        """Weight of geometric optics along the track: 1 inside the GO stretches, 0 outside, with a smooth
+        (C2) ramp inside each stretch at an end that is not an end of the track."""
+        s = np.asarray(s, dtype=np.float64)
+        b = np.zeros(s.shape)
+        lo, hi = self.s_range
+        for a, e in self.go_intervals:
+            L = min(0.5 * (e - a), max(64 * self._ds_grid, 0.1 * (e - a)))   # gentle ramps: few spline points
+            wl = np.ones(s.shape) if a <= lo else _smoothstep((s - a) / L)
+            wr = np.ones(s.shape) if e >= hi else _smoothstep((e - s) / L)
+            b = np.maximum(b, np.where((s >= a) & (s <= e), wl * wr, 0.0))
+        return b
+
+    def _F_track(self, s):
+        """F along the track: wave optics, geometric optics, or the blend of the two (see _setup_geometric)."""
+        if self.go_mode is None:
+            return self._F(s)
+        if self.go_mode == "only":
+            return self._F(s, geometric="only")
+        s = np.asarray(s, dtype=np.float64)
+        b = self._go_weight(s)
+        F = np.zeros(s.shape, dtype=complex)
+        need_w, need_g = b < 1, b > 0
+        if need_w.any():
+            F[need_w] = (1 - b[need_w]) * self._F(s[need_w])
+        if need_g.any():
+            F[need_g] += b[need_g] * self._F(s[need_g], geometric="only")
+        return F
+
+    # ---------------------------------------------------------------- F along the track
+    def _build_spline(self):
+        lo, hi = self.s_range
+        # start with ~16 points per oscillation of exp(i w y) and at least 64 points
+        n = int(min(self.max_points, max(64, np.ceil(16 * self.w * (hi - lo) / (2 * np.pi)) + 1)))
+        s = np.linspace(lo, hi, n)
+        F = self._F_track(s)
+        while True:
+            mid = 0.5 * (s[:-1] + s[1:])
+            Fm = self._F_track(mid)
+            err = float(np.max(np.abs(CubicSpline(s, F)(mid) - Fm)))
+            s_all = np.empty(2 * s.size - 1); F_all = np.empty(2 * s.size - 1, dtype=complex)
+            s_all[0::2], s_all[1::2] = s, mid
+            F_all[0::2], F_all[1::2] = F, Fm
+            s, F = s_all, F_all
+            if err <= self.tol:
+                break
+            if s.size > self.max_points:
+                sys.stderr.write(f"Warning: F along the track only converged to {err:.1e} (tolerance "
+                                 f"{self.tol:.1e}) with {s.size} points; raise max_points or loosen the tolerance.\n")
+                break
+        self.track_s, self.track_F, self.track_error = s, F, err
+        self.spline = CubicSpline(s, F)
+
+    def amplification(self, offset, count):
+        """Complex F for `count` samples starting `offset` seconds into the run."""
+        elapsed = offset + np.arange(count, dtype=np.float64) * self.delta_t
+        t = elapsed / _SECONDS_PER_DAY    # days from the start of the run
+        out = np.empty(count, dtype=complex)
+        for a in range(0, count, self.chunk_size):
+            s = self._s_of_t(t[a:a + self.chunk_size])
+            out[a:a + self.chunk_size] = self.spline(np.clip(s, *self.s_range))
+        return out
+
+
+def _lens_model_from_config(sec):
+    """The lens model named in [lensing]: lens_model = a name registered in gwlens.solver.lensmodels, or
+    lens_function = module.function (a function func(w, ...) of the source position and lens parameters;
+    registered there with lens=..., dim=... it is evaluated with one solver per stretch of the track)."""
+    func_path = sec.get("lens_function", fallback=None)
+    if func_path:
+        import importlib
+        module, attr = func_path.rsplit(".", 1)
+        func = getattr(importlib.import_module(module), attr)
+        name = sec.get("lens_model", fallback=attr)
+        if name in lensmodels._REGISTRY:          # importing the module registered it under this name
+            return lensmodels.get_lens_model(name)
+        return lensmodels.get_lens_model(func)
+    return lensmodels.get_lens_model(sec.get("lens_model"))
+
+
 def prepare_lensing(config, cw_params, delta_t, run_seconds):
     """
-    Read [lensing], load the lookup table and return a LensingModel, or None.
+    Read [lensing] and return the amplification factor along the microlensing track, or None.
+
+    Two ways to get F, chosen by [lensing]:
+      * lens_lookup_table given: F from the HDF5 lookup table (LensingModel), lens_model one of
+        LENS_MODEL_PARAMETERS;
+      * no lens_lookup_table: F computed with the gwlens solvers (SolverLensingModel) for any lens model
+        of gwlens.solver.lensmodels (point, sis, cis, nfw, point_shear, sis_shear, nfw_shear, ...) or your
+        own (lens_function = module.function). Its parameters are read from [lensing] by name (e.g.
+        rc = 0.1, kappa_s = 0.6, kappa = 0.3, gamma1 = 0.2); further keys: track_angle (2D models),
+        time_origin (none / first_image), track_tolerance, and the switch to geometric optics at large w:
+        geometric_optics (none / auto / fixed / only; default none), w_switch, geometric_tolerance
+        (default 1e-3), geometric_probes (default 32).
+    Both share distance_to_lens, distance_to_source, velocity, lens_mass, y0,
+    time_of_closest_approach and dimensionless_frequency.
 
     delta_t is the sample spacing [s] and run_seconds the length of the whole
     run, from the first sample of the first segment to the last sample of the
@@ -658,8 +924,8 @@ def prepare_lensing(config, cw_params, delta_t, run_seconds):
 
     Returns:
     --------
-    LensingModel or None
-        A LensingModel object if successful, or None if an error occurs.    
+    LensingModel, SolverLensingModel or None
+        The model giving F(t) segment by segment (amplification(offset, count)), or None if an error occurs.
     """
     if not config.has_section("lensing"):
         sys.stderr.write("lensing = true but there is no [lensing] section.\n")
@@ -668,13 +934,24 @@ def prepare_lensing(config, cw_params, delta_t, run_seconds):
 
     lens_model = sec.get("lens_model", fallback=None)
     table_path = sec.get("lens_lookup_table", fallback=None)
-    if lens_model is None or table_path is None:
-        sys.stderr.write("[lensing] needs lens_model and lens_lookup_table.\n")
+    use_table = table_path is not None
+    try:
+        go_mode = geometric_mode(sec.get("geometric_optics", fallback=None))
+    except ValueError as e:
+        sys.stderr.write(f"[lensing] {e}\n")
         return None
-    if lens_model not in LENS_MODEL_PARAMETERS:
+    if use_table and go_mode is not None:
+        sys.stderr.write("[lensing] geometric_optics needs a lens model computed with the gwlens solvers "
+                         "(remove lens_lookup_table, or set geometric_optics = none).\n")
+        return None
+    if lens_model is None and not sec.get("lens_function", fallback=None):
+        sys.stderr.write("[lensing] needs lens_model (and lens_lookup_table for a lookup table).\n")
+        return None
+    if use_table and lens_model not in LENS_MODEL_PARAMETERS:
         sys.stderr.write(
-            f"[lensing] unsupported lens_model {lens_model!r}; known models: "
-            f"{', '.join(sorted(LENS_MODEL_PARAMETERS))}\n"
+            f"[lensing] unsupported lens_model {lens_model!r} for a lookup table; known models: "
+            f"{', '.join(sorted(LENS_MODEL_PARAMETERS))} (without lens_lookup_table any model of "
+            f"gwlens.solver.lensmodels can be used)\n"
         )
         return None
 
@@ -697,20 +974,45 @@ def prepare_lensing(config, cw_params, delta_t, run_seconds):
     # Optional: when the closest approach happens, in days from the start of
     # the run. Defaults to the middle of the run.
     t0 = sec.getfloat("time_of_closest_approach", fallback=None)
-    selection = {
-        key: sec.getfloat(key)
-        for key in ("f_pbh", "m_pbh", "rs") if key in sec
-    }
 
-    print(f"Lensing enabled: model {lens_model}, table {table_path}")
-    try:
-        lens_data = _load_hdf5_table(table_path, lens_model)
-        w_values, y_values, real_spline, imag_spline, chosen = (
-            build_amplification_splines(lens_data, lens_model, selection)
-        )
-    except (OSError, ValueError, KeyError) as e:
-        sys.stderr.write(f"Error loading lens data: {e}\n")
-        return None
+    # ---- the lens: a lookup table, or a lens model computed with the gwlens solvers
+    if use_table:
+        selection = {
+            key: sec.getfloat(key)
+            for key in ("f_pbh", "m_pbh", "rs") if key in sec
+        }
+        print(f"Lensing enabled: model {lens_model}, table {table_path}")
+        try:
+            lens_data = _load_hdf5_table(table_path, lens_model)
+            w_values, y_values, real_spline, imag_spline, chosen = (
+                build_amplification_splines(lens_data, lens_model, selection)
+            )
+        except (OSError, ValueError, KeyError) as e:
+            sys.stderr.write(f"Error loading lens data: {e}\n")
+            return None
+    else:
+        try:
+            model = _lens_model_from_config(sec)
+        except (ValueError, TypeError, ImportError, AttributeError) as e:
+            sys.stderr.write(f"[lensing] {e}\n  models available: {lensmodels.available_lens_models()}\n")
+            return None
+        lens_params = {}
+        for p in model.parameters:
+            if p in model.source_parameters:
+                continue
+            if p in sec:
+                try:
+                    lens_params[p] = parse_number(sec[p])
+                except ValueError as e:
+                    sys.stderr.write(f"[lensing] {p}: {e}\n")
+                    return None
+            elif p not in model.defaults:
+                sys.stderr.write(f"[lensing] lens model '{model.name}' needs '{p}' "
+                                 f"(parameters: {', '.join(model.all_parameters)})\n")
+                return None
+        chosen = {}
+        print(f"Lensing enabled: model {model.name} ({model.dim}D, computed with the gwlens solvers), "
+              f"parameters {lens_params or '-'}")
 
     # Redshifted lens mass: from [lensing], else the m_pbh taken from the table.
     lens_mass = sec.getfloat("lens_mass", fallback=None)
@@ -724,7 +1026,7 @@ def prepare_lensing(config, cw_params, delta_t, run_seconds):
     w = sec.getfloat("dimensionless_frequency", fallback=None)
     if w is None:
         w = _W_FACTOR * lens_mass * cw_params["frequency"]
-    if not w_values[0] <= w <= w_values[-1]:
+    if use_table and not w_values[0] <= w <= w_values[-1]:
         sys.stderr.write(
             f"Warning: w = {w:.6g} is outside the table range "
             f"[{w_values[0]:.6g}, {w_values[-1]:.6g}]; the spline is clamped to the "
@@ -743,6 +1045,38 @@ def prepare_lensing(config, cw_params, delta_t, run_seconds):
             "wildly different; check that EinsteinCrossingTime returns days.\n"
         )
 
+    # ---- F along the track
+    if not use_table:
+        track_angle = parse_number(sec.get("track_angle", "0"))
+        origin = sec.get("time_origin", "none").strip().lower()
+        time_origin = None if origin in ("none", "") else origin
+        tol = sec.getfloat("track_tolerance", fallback=1e-6)
+        w_switch = sec.get("w_switch", fallback=None)
+        w_switch = None if w_switch in (None, "") else parse_number(w_switch)
+        go_tol = sec.getfloat("geometric_tolerance", fallback=1e-3)
+        n_probe = sec.getint("geometric_probes", fallback=32)
+        try:
+            model = SolverLensingModel(model, lens_params, w, lens_mass, TE, t_obs, y0, delta_t, t0=t0,
+                                       track_angle=track_angle, time_origin=time_origin, tol=tol,
+                                       geometric=go_mode, w_switch=w_switch, geometric_tol=go_tol,
+                                       n_probe=n_probe)
+        except Exception as e:
+            sys.stderr.write(f"Error computing F along the track with the gwlens solvers: {e!r}\n")
+            return None
+        s0, s1 = model.s_range
+        what = "y" if model.dim == 1 else f"u = (t - t0)/TE (track angle {track_angle:g} rad)"
+        print(f"  closest approach at {model.t0:.6g} days into the run; {what} from {s0:.4g} to {s1:.4g}; "
+              f"time origin: {time_origin or 'none'}")
+        print(f"  F along the track: {model.track_s.size} points, spline accuracy {model.track_error:.1e}, "
+              f"|F| in [{np.abs(model.track_F).min():.4f}, {np.abs(model.track_F).max():.4f}]")
+        if go_mode is not None:
+            where = ("nowhere (wave optics everywhere)" if model.go_mode is None else
+                     "the whole track" if model.go_mode == "only" else
+                     ", ".join(f"[{a:.4g}, {b:.4g}]" for a, b in model.go_intervals))
+            print(f"  geometric optics ({go_mode}, tolerance {go_tol:g}): used on {where}")
+        return model
+
+    # lookup table: check that the track enters the table, then the LensingModel
     y_lo, y_hi = float(y_values[0]), float(y_values[-1])
     if y0 > y_hi:
         sys.stderr.write(
@@ -801,6 +1135,8 @@ def prepare_lensing(config, cw_params, delta_t, run_seconds):
         )
 
     return model
+
+
 
 
 def generate_signal(detector, cw_params, ref_gps_time, einstein_factor,amplification=None):
