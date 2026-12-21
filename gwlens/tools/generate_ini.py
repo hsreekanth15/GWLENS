@@ -1,54 +1,40 @@
 def write_parameters_ini(output_file="parameters.ini"):
-    content = """#author: Sreekanth Harikumar
+    content = """
 
-#*****************************************#
-[Source]
-#*****************************************#
 
-# Gravitational wave frequency of the source
-frequency = 100
-#Ds : Distance to source in kpc
-Ds = 16
+    
+#****************************************#
+[lensing]
+#****************************************#
 
-#*****************************************#
-[Lens]
-#*****************************************#
+lens_model = point
+lens_mass = 1000              
+distance_to_lens = 1.0   
+distance_to_source = 2.0
+velocity = 200
+y0 = 0.1                  
+time_of_closest_approach = 30   # days from the start of the run (default: the middle)
+time_origin = none              # none (default) or first_image
+track_tolerance = 1e-6          # accuracy of F along the track
+geometric_optics = auto         # none (default) / auto / fixed / only
+geometric_tolerance = 1e-3      # accepted |F_wave - F_GO| / sum sqrt|mu| (auto; fixed warns above it)
+w_switch = 500                  # fixed: GO if w >= w_switch; auto: no GO below it (optional)
+geometric_probes = 32           # auto: initial wave-optics probes along the track
 
-#Model of the lens
-lensmodel = point
-# Mass of the lens in solar mass
-lensmass = 1000 
-#Dl :  Distance to lens in kpc
-Dl = 8
-#Distance between lens and source in kpc (might be modified in the future to be computed from Dl and Ds or redshift)
-Dls = 8
-#*****************************************#
-[Microlens]
-#*****************************************#
+#If you use external-shear
 
-#v :  velocity of the lens (not relative velocity) in 1 km/s
-v = 200
-# The micorlensing closest impact parameter y0 in literature
-closest_approach = 0.01
-# Time at which the maximum peak is observed
-Time_of_closest_approach = 0
-#Period of observation
-Tobs = 1000
-#sampling_number. Set it low for speed but this will affect accuracy.
-Number_of_samples = 1000
+kappa = 0.6
+gamma1 = 0.6
+gamma2 = 0.0
+track_angle = np.pi/6       # direction of motion in the lens plane [rad]
 
-#*****************************************#
-[Output]
-#*****************************************#
 
-#Name of the output folder in which the results are stored
-outdir = outdir
+# --- your own model ----------------------------------------------------------------------------------
+# lens_function = my_lenses.binary_point     # module.function, importable (on PYTHONPATH)
+# lens_model = binary_point                  # the name it is registered under (optional)
+# d = 1.0                                    # its parameters
 
-#*****************************************#
-[Plots]
-#*****************************************#
 
-generate_plots = True
 #*****************************************#
 [tdfstat]
 starting_gpstime=1000000000
@@ -84,49 +70,7 @@ recovery_lens_table = #path/to/lens/table.hdf5
 injection_lensmodel = point
 injection_lens_table = #path/to/lens/table.hdf5
 
-#*****************************************#
-[Interpolation]
-#*****************************************#
 
-filename = result_point
-lensmodel = point
-mpi = True #if True, the interpolation will be done using MPI parallelization. If False, it will be done using multiprocessing
-n-parallel = 4
-precision = 20
-
-dimensionless_frequency_lower_limit =  0.00001
-dimensionless_frequency_upper_limit =  100
-dimensionless_frequency_samples =  1000
-dimensionless_frequency_gridspace = linear
-
-impact_parameter_lower_limit = 0.01
-impact_parameter_upper_limit  = 1
-impact_parameter_samples = 1
-impact_parameter_gridspace = linear
-
-scale_radius_lower_limit = 2.1
-scale_radius_upper_limit = 3
-scale_radius_samples = 2
-
-powerlaw_coreradius = 0.1
-powerlaw_amplitude = 1.0
-powerlaw_exponent = 1.0
-
-f_pbh_lower_limit = 0.5
-f_pbh_upper_limit = 1.0
-f_pbh_samples = 1.0
-f_pbh_gridspace = linear
-
-m_pbh_lower_limit =  10
-m_pbh_upper_limit = 1000
-m_pbh_samples = 1
-m_pbh_gridspace = linear
-
-cis_coreradius = 0.1
-cis_coreradius_lower_limit = 
-cis_coreradius_upper_limit = 
-cis_coreradius_samples = 
-cis_coreradius_gridspace = linear
 
 
 """
