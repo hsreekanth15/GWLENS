@@ -26,6 +26,10 @@ try:                                    # optional: keeps BLAS single-threaded i
     from threadpoolctl import ThreadpoolController
 except ImportError:
     ThreadpoolController = None
+try:                                    # geometric optics at large w (images, F_GO and the switch to it)
+    from . import geometric as _go
+except ImportError:                     # solver1d.py used outside the package
+    import geometric as _go
 
 
 class Potential:
@@ -1607,9 +1611,9 @@ class Solver1D:
         """
         Time delay of the first image, T_min(y) = min over s of ``T(s) = (s - y)^2/2 - psi(|s|)`` on the lens
         axis (the global minimum of the Fermat potential), for a source position or an array of them.
-        It is phi_m(y) of Takahashi & Nakamura (2003) for the point mass. Start at the lowest point of a
-        grid in ``|s|`` on both sides of the lens, then safeguarded Newton iteration on T'(s) = 0 to rounding
-        (psi' by the complex step, psi'' by central differences of psi').
+        It is phi_m(y) of Takahashi & Nakamura (2003) for the point mass. The earliest of the images found by
+        gwlens.solver.geometric (geometric.first_arrival, the one image finder of the package: roots of
+        T'(s) = 0 bracketed on a grid in |s| on both sides of the lens and refined to rounding).
 
         Not doing this correct will create a mismatch in phase plot of the lensing amplification and likely also
         shift the geocentric time.
@@ -1623,60 +1627,12 @@ class Solver1D:
         yf  = y.ravel()
         if yf.size == 1 and float(yf[0]) in self._tmincache:
             return self._tmincache[float(yf[0])] if shape == () else np.full(shape, self._tmincache[float(yf[0])])
-        x, ps = self.timedelay_grid()[:2]
-        out = np.empty(yf.size)
-        step = max(1, 4_000_000 // x.size)
-        for a in range(0, yf.size, step):
-            yc = yf[a:a + step, None]
-            with np.errstate(all="ignore"):
-                Tp = 0.5 * (x[None, :] - yc) ** 2 - ps[None, :]           # s = +|s| (source side)
-                Tm = 0.5 * (x[None, :] + yc) ** 2 - ps[None, :]           # s = -|s|
-            Tp = np.where(np.isfinite(Tp), Tp, np.inf)
-            Tm = np.where(np.isfinite(Tm), Tm, np.inf)
-            ip, im = np.argmin(Tp, axis=1), np.argmin(Tm, axis=1)
-            r = np.arange(yc.shape[0])
-            side = np.where(Tp[r, ip] <= Tm[r, im], 1.0, -1.0)
-            i = np.where(side > 0, ip, im)
-            out[a:a + step] = self._refine_min(x, i, side, yc[:, 0], np.minimum(Tp[r, ip], Tm[r, im]))
+        out = np.atleast_1d(_go.first_arrival(self.lens, yf))
         if yf.size == 1:
             if len(self._tmincache) > 256:
                 self._tmincache.clear()
             self._tmincache[float(yf[0])] = float(out[0])
         return float(out[0]) if shape == () else out.reshape(shape)
-
-    def _refine_min(self, x, i, side, y, T_grid):
-        """Minimum of T(x) = (x - side y)^2/2 - psi(x) near grid point x[i] (bracket x[i-1], x[i+1])."""
-        lens = self.lens
-        n = x.size
-        inner = (i > 0) & (i < n - 1)
-        lo, hi = x[np.clip(i - 1, 0, n - 1)], x[np.clip(i + 1, 0, n - 1)]
-        dT = lambda z: z - side * y - lens.dpsi(z)
-        with np.errstate(all="ignore"):
-            ok = inner & (dT(lo) < 0) & (dT(hi) > 0)
-        z = x[i].astype(float).copy()
-        if ok.any():
-            zl, zh, zz, sy = lo[ok], hi[ok], z[ok], (side * y)[ok]
-            for _ in range(60):
-                g = zz - sy - lens.dpsi(zz)
-                h = 1e-6 * zz
-                d2 = 1.0 - (lens.dpsi(zz + h) - lens.dpsi(zz - h)) / (2 * h)
-                neg = g < 0
-                zl = np.where(neg, zz, zl)
-                zh = np.where(neg, zh, zz)
-                with np.errstate(all="ignore"):
-                    zn = zz - g / d2
-                bad = ~np.isfinite(zn) | (zn < zl) | (zn > zh)       # g = 0 gives zn = zz = zl or zh: done
-                zn = np.where(bad, 0.5 * (zl + zh), zn)
-                done = (np.abs(zn - zz) <= 4e-16 * zz) | (zh - zl <= 4e-16 * zz)
-                zz = zn
-                if done.all():
-                    break
-            z[ok] = zz
-        T = 0.5 * (z - side * y) ** 2 - lens.real(z)
-        if not ok.all():
-            _warn_once("tmin", "first_image_delay: minimum of T at the edge of the search grid; grid value used")
-            T = np.where(ok, T, T_grid)
-        return T
 
     def _spectrum_exact(self, wp, y):
         total = np.empty(wp.size, dtype=complex)
@@ -2006,7 +1962,8 @@ def _err_kw(s, kw):
     return dict(kw, ngl=kw.get("ngl", 32) + 8, nlag=kw.get("nlag", 30) + 10, xb_min=1.5 * s.xb0)
 
 
-def amplification(w, y, lens, estimate_error=False, **kw):
+def amplification(w, y, lens, estimate_error=False, geometric=None, w_switch=None, geometric_tol=1e-3,
+                  geometric_blend=0.0, n_probe=32, **kw):
     """
     F(w, y) for scalars or arrays, with numpy broadcasting: the result has the broadcast shape of w and
     y, and one solver serves all points. The fastest path is chosen from the inputs:
@@ -2033,13 +1990,29 @@ def amplification(w, y, lens, estimate_error=False, **kw):
     estimate_error : bool, optional
         If True, also returns ``|F - F'|`` with F' from a solver with more nodes and a farther split
         (an estimate of the error, same shape as F).
+    geometric : None, 'auto', 'fixed' or 'only', optional
+        Geometric optics at large w (see gwlens.solver.geometric): wave optics where it is needed, the
+        image sum where it is accurate. None (default): wave optics only. 'auto': GO where it agrees with
+        wave optics to geometric_tol (a switch frequency per source position, or, for one frequency and many
+        positions, the positions where it holds, found with a few wave-optics probes). 'fixed': GO for
+        w >= w_switch. 'only': GO everywhere.
+    w_switch : float, optional
+        'fixed': the switch frequency. 'auto': GO is not used below it.
+    geometric_tol : float, optional
+        Accepted ``|F_wave - F_GO| / sum_j sqrt|mu_j|`` (default 1e-3).
+    geometric_blend : float, optional
+        > 0: wave optics and GO blended smoothly over [w_s, w_s (1 + geometric_blend)] above the switch
+        frequency w_s (default 0: a jump of at most geometric_tol).
+    n_probe : int, optional
+        Initial number of wave-optics probes for one frequency and many positions ('auto'; default 32).
     **kw : dict
         Keyword arguments of Solver1D (see the Solver1D class for available options).
 
     Returns
     -------
     F with the broadcast shape of w and y (a complex scalar if both are scalars); with
-    estimate_error, the tuple (F, error).
+    estimate_error, the tuple (F, error). With geometric on, the error of a GO value is the accepted
+    bound geometric_tol x sum_j sqrt|mu_j|.
     """
     wb, yb = np.broadcast_arrays(np.asarray(w, dtype=float), np.abs(np.asarray(y, dtype=float)))
     shape, wf, yf = wb.shape, wb.ravel(), yb.ravel()
@@ -2048,12 +2021,11 @@ def amplification(w, y, lens, estimate_error=False, **kw):
         F = np.ones(shape, dtype=complex)
         F, E = (F[()], np.zeros(shape)[()]) if shape == () else (F, np.zeros(shape))
         return (F, E) if estimate_error else F
-    wlo, whi, yu = wf[pos].min(), wf[pos].max(), np.unique(yf[pos])
-    with _solver_for(lens, wlo, whi, yu, kw) as s:
-        F = _evaluate_pairs(s, wf, yf)
-    if estimate_error:
-        with _solver_for(lens, wlo, whi, yu, _err_kw(s, kw)) as s2:
-            E = np.abs(_evaluate_pairs(s2, wf, yf) - F)
+    if _go._mode(geometric) is not None:
+        F, E = _hybrid(lens, wf, yf, kw, estimate_error, geometric, w_switch, geometric_tol, geometric_blend,
+                       n_probe)
+    else:
+        F, E = _wave_pairs(lens, wf, yf, kw, estimate_error)
     F = F.reshape(shape)
     if shape == ():
         F = F[()]
@@ -2061,6 +2033,39 @@ def amplification(w, y, lens, estimate_error=False, **kw):
         return F
     E = E.reshape(shape)
     return F, (E[()] if shape == () else E)
+
+
+def _wave_pairs(lens, wf, yf, kw, estimate_error=False):
+    """Wave-optics F at the pairs (wf[i], yf[i]) (flat arrays) with one solver, and the error estimate (or None)."""
+    pos = wf > 0
+    if not pos.any():
+        return np.ones(wf.size, dtype=complex), (np.zeros(wf.size) if estimate_error else None)
+    wlo, whi, yu = wf[pos].min(), wf[pos].max(), np.unique(yf[pos])
+    with _solver_for(lens, wlo, whi, yu, kw) as s:
+        F = _evaluate_pairs(s, wf, yf)
+    E = None
+    if estimate_error:
+        with _solver_for(lens, wlo, whi, yu, _err_kw(s, kw)) as s2:
+            E = np.abs(_evaluate_pairs(s2, wf, yf) - F)
+    return F, E
+
+
+def _hybrid(lens, wf, yf, kw, estimate_error, geometric, w_switch, tol, blend, n_probe):
+    """F (and the error estimate) at the pairs (wf[i], yf[i]) with the switch to geometric optics
+    (gwlens.solver.geometric.hybrid; the wave optics are _wave_pairs)."""
+    if not isinstance(lens, Potential):
+        lens = Potential(lens)
+    wave = lambda wq, Yq: _wave_pairs(lens, np.asarray(wq, dtype=float), np.abs(np.asarray(Yq, dtype=float)).ravel(),
+                                      kw)[0]
+    F, info = _go.hybrid(wf, yf, lens, wave, geometric=geometric, w_switch=w_switch, tol=tol, blend=blend,
+                         time_origin=kw.get("time_origin", "first_image"), n_probe=n_probe)
+    E = None
+    if estimate_error:
+        E = info["bound"].copy()
+        sel = np.isfinite(info["F_wave"])
+        if sel.any():
+            E[sel] = np.maximum(E[sel], _wave_pairs(lens, wf[sel], yf[sel], kw, True)[1])
+    return F, E
 
 
 def _solver_for(lens, wmin, wmax, ys, kw):
@@ -2103,7 +2108,8 @@ def _evaluate_pairs(s, wf, yf):
     return out
 
 
-def amplification_spectrum(ws, y, lens, estimate_error=False, **kw):
+def amplification_spectrum(ws, y, lens, estimate_error=False, geometric=None, w_switch=None, geometric_tol=1e-3,
+                           geometric_blend=0.0, **kw):
     """
 
     F on an array of frequencies for one source position: the frequency spectrum of the amplification
@@ -2120,6 +2126,8 @@ def amplification_spectrum(ws, y, lens, estimate_error=False, **kw):
         Lens model function.
     estimate_error : bool, optional
         If True, also returns an estimate of the error in the computed amplification factor.
+    geometric, w_switch, geometric_tol, geometric_blend : optional
+        Geometric optics at large w, as in amplification (default None: wave optics only).
     **kw : dict
         Additional keyword arguments to pass to the Solver1D class.(See the Solver1D class for available options.)
 
@@ -2128,6 +2136,9 @@ def amplification_spectrum(ws, y, lens, estimate_error=False, **kw):
     Amplification factor F at the specified frequencies. If estimate_error is True, also returns an array of estimated errors.
     """
     ws = np.atleast_1d(np.asarray(ws, dtype=float))
+    if _go._mode(geometric) is not None:
+        return amplification(ws, y, lens, estimate_error=estimate_error, geometric=geometric, w_switch=w_switch,
+                             geometric_tol=geometric_tol, geometric_blend=geometric_blend, **kw)
     wp = ws[ws > 0]
     if wp.size == 0:
         F = np.ones(ws.size, dtype=complex)
@@ -2158,7 +2169,7 @@ def _y_range(ys):
     return 0.5 * (lo + hi), 0.5 * (hi - lo) * (1 + 1e-9) + 1e-12
 
 
-def amplification_profile(w, ys, lens, **kw):
+def amplification_profile(w, ys, lens, geometric=None, w_switch=None, geometric_tol=1e-3, n_probe=32, **kw):
 
     """
     F at one frequency for many source positions ys (any shape): the profile of the amplification in y
@@ -2173,6 +2184,9 @@ def amplification_profile(w, ys, lens, **kw):
         Array of source positions.
     lens : callable
         Lens model function.
+    geometric, w_switch, geometric_tol, n_probe : optional
+        Geometric optics at large w, as in amplification (default None: wave optics only). 'auto' finds the
+        positions where it is accurate with a few wave-optics probes (ys taken as points along a track).
     **kw : dict
         Additional keyword arguments to pass to the Solver1D class.(See the Solver1D class for available options.)
     
@@ -2180,6 +2194,9 @@ def amplification_profile(w, ys, lens, **kw):
     -------
     Amplification factor F at the specified frequency for each source position in ys.   
     """
+    if _go._mode(geometric) is not None:
+        return amplification(float(w), ys, lens, geometric=geometric, w_switch=w_switch, geometric_tol=geometric_tol,
+                             n_probe=n_probe, **kw)
     yc, R = _y_range(ys)
     with Solver1D(lens, yc, w, w, y_radius=R, **kw) as s:
         return s.profile(w, ys)

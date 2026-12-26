@@ -77,5 +77,6 @@ cw_microlensing
 solver1d
 solver2d
 parameter_estimation
+datagen
 modules
 ```

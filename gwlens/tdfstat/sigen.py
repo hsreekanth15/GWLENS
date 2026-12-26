@@ -164,7 +164,7 @@ class TimeSeries:
             cos_2psi * sin_lon * sin_dec * cos_2ra
             + 0.25 * sin_2psi * (3.0 - cos_2lon) * sin_dec * sin_2ra
             + cos_2psi * cos_lon * cos_dec * cos_ra
-            + 0.25 * sin_2psi * sin_2lon * cos_dec * sin_ra
+            + 0.5 * sin_2psi * sin_2lon * cos_dec * sin_ra
         )
         return a, b
 
@@ -229,9 +229,9 @@ class TimeSeries:
 
 
         # original
-        zero_order = (1.0 + r_dot_n) * frequency * self.time_array
+        #zero_order = (1.0 + r_dot_n) * frequency * self.time_array
         # fixed: delay added to the time; Doppler term uses the full frequency (fpo/2 + frequency)
-        #zero_order = frequency * self.time_array + (frequency + 0.5 * self.starting_frequency) * r_dot_n
+        zero_order = frequency * self.time_array + (frequency + 0.5 * self.starting_frequency) * r_dot_n
         first_order = self.t_plus_t2_over_2 * spin_down
         return 2.0 * np.pi * (zero_order + first_order)
 
