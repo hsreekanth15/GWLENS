@@ -29,6 +29,10 @@ try:
     from threadpoolctl import ThreadpoolController  
 except ImportError:
     ThreadpoolController = None
+try:                                    # geometric optics at large w (images, F_GO and the switch to it)
+    from . import geometric as _go
+except ImportError:                     # solver2d.py used outside the package
+    import geometric as _go
 
 _GL, _LAG = {}, {}
 
@@ -170,6 +174,7 @@ class Lens:
         self.singular = _unique_points(singular)
         self.q_inf = q_inf
         self._checked = False
+        self._shear = [None]            # per term: (kappa, gamma1, gamma2) if it is an external_shear
 
     def psi(self, x1, x2):
         out = self._terms[0](x1, x2)
@@ -185,7 +190,30 @@ class Lens:
         new.singular = _unique_points(self.singular + other.singular)
         new.q_inf = None if (self.q_inf is None or other.q_inf is None) else self.q_inf + other.q_inf
         new._checked = False
+        new._shear = self._shear_list() + other._shear_list()
         return new
+
+    def _shear_list(self):
+        return list(getattr(self, "_shear", [None] * len(self._terms)))
+
+    def macro_split(self):
+        """(micro, kappa, gamma1, gamma2): the external_shear terms of this lens summed into one macro
+        model, and a Lens of all the other terms (None if there are none)."""
+        sh = self._shear_list()
+        k = sum(t[0] for t in sh if t is not None)
+        g1 = sum(t[1] for t in sh if t is not None)
+        g2 = sum(t[2] for t in sh if t is not None)
+        terms = [f for f, t in zip(self._terms, sh) if t is None]
+        if not terms:
+            return None, k, g1, g2
+        micro = Lens.__new__(Lens)
+        micro._terms = terms
+        micro.singular = list(self.singular)
+        q_sh = sum(t[0] + np.hypot(t[1], t[2]) for t in sh if t is not None)
+        micro.q_inf = None if self.q_inf is None else max(0.0, self.q_inf - q_sh)
+        micro._checked = self._checked
+        micro._shear = [None] * len(terms)
+        return micro, k, g1, g2
 
     def grad(self, x1, x2, h=1e-20):
         """(d psi/d x1, d psi/d x2) at real points by the complex step (exact to rounding)."""
@@ -275,7 +303,9 @@ def external_shear(gamma1=0.0, gamma2=0.0, kappa=0.0):
     """``psi = kappa |x|^2/2 + [gamma1 (x1^2 - x2^2) + 2 gamma2 x1 x2]/2``."""
     g1, g2, k = float(gamma1), float(gamma2), float(kappa)
     f = lambda x1, x2: 0.5 * (k * (x1 * x1 + x2 * x2) + g1 * (x1 * x1 - x2 * x2) + 2 * g2 * x1 * x2)
-    return Lens(f, singular=[], q_inf=k + np.hypot(g1, g2))
+    lens = Lens(f, singular=[], q_inf=k + np.hypot(g1, g2))
+    lens._shear = [(k, g1, g2)]          # lets make_solver route saddle / maximum macro images
+    return lens
 
 
 # Planck Taper window
@@ -583,7 +613,7 @@ class Solver2D:
         self._tdgrid = None
         self._tdcache = {}
         self.time_origin = _time_origin_mode(time_origin)
-        self._tmincache, self._tmingrid = {}, None
+        self._tmincache = {}
         self.n_workers = available_cores() if (n_workers is None or n_workers <= 0) else int(n_workers)
         if threads is None or threads == "auto":
             self.threads = "auto"
@@ -618,7 +648,9 @@ class Solver2D:
         else:
             q = _estimate_q_inf(lens, S.mean(axis=0) if len(S) else np.zeros(2))
         if q >= 1:
-            raise ValueError(f"kappa + |gamma| = {q:.3f} >= 1: the tail cannot be rotated upward in every direction.")
+            raise ValueError(f"kappa + |gamma| = {q:.3f} >= 1: the tail cannot be rotated upward in every direction. "
+                             "Use make_solver(...) or the amplification functions, which route saddle and "
+                             "maximum macro images (given with external_shear) to the macro solver.")
         thr = max(0.5, 0.5 * (1 + q))
 
         def layout(c):
@@ -1113,10 +1145,9 @@ class Solver2D:
     def first_image_delay(self, y):
         """
         Time delay of the first image, T_min(y) = min over x of ``T(x) = |x - y|^2/2 - psi(x)`` (the global
-        minimum of the Fermat potential; GLoW's t_min), for source positions y of shape (2,) or (..., 2).
-        All local minima of T on a grid over ``|x - c| <= x_b`` (where every image lies) are refined by a
-        damped Newton iteration to rounding (gradient by the complex step, Hessian by central
-        differences of the gradient); the lowest is returned.
+        minimum of the Fermat potential; GLoW's t_min), for source positions y of shape (2,) or (..., 2):
+        the earliest of the images found by gwlens.solver.geometric (geometric.first_arrival, the one image
+        finder of the package).
         """
         y = np.asarray(y, dtype=float)
         shape = y.shape[:-1]
@@ -1125,91 +1156,12 @@ class Solver2D:
             key = (float(yf[0, 0]), float(yf[0, 1]))
             if key in self._tmincache:
                 return self._tmincache[key] if shape == () else np.full(shape, self._tmincache[key])
-        if self._tmingrid is None:
-            g = np.linspace(-self.xb0, self.xb0, 161)
-            X1, X2 = np.meshgrid(self.c[0] + g, self.c[1] + g, indexing="ij")
-            with np.errstate(all="ignore"):
-                ps = np.real(self.lens.psi(X1, X2))
-            self._tmingrid = (X1, X2, np.where(np.isfinite(ps), ps, np.nan))
-        X1, X2, ps = self._tmingrid
-        n = X1.shape[0]
-        out = np.empty(yf.shape[0])
-        step = max(1, 4_000_000 // X1.size)
-        for a in range(0, yf.shape[0], step):
-            yc = yf[a:a + step]
-            with np.errstate(all="ignore"):
-                T = 0.5 * ((X1[None] - yc[:, 0, None, None]) ** 2 + (X2[None] - yc[:, 1, None, None]) ** 2) - ps[None]
-            T = np.where(np.isfinite(T), T, np.inf)
-            C = T[:, 1:-1, 1:-1]
-            m = np.isfinite(C)
-            for di in (-1, 0, 1):
-                for dj in (-1, 0, 1):
-                    if di or dj:
-                        m &= C <= T[:, 1 + di:n - 1 + di, 1 + dj:n - 1 + dj]
-            k, i, j = np.nonzero(m)
-            if k.size == 0 or np.unique(k).size < yc.shape[0]:      # no interior minimum: lowest grid point
-                flat = T.reshape(yc.shape[0], -1).argmin(axis=1)
-                k = np.concatenate([k, np.arange(yc.shape[0])])
-                i = np.concatenate([i, flat // n - 1]); j = np.concatenate([j, flat % n - 1])
-            x1, x2, Tm = self._refine_min(X1[i + 1, j + 1], X2[i + 1, j + 1], yc[k, 0], yc[k, 1])
-            best = np.full(yc.shape[0], np.inf)
-            np.minimum.at(best, k, Tm)
-            out[a:a + step] = best
+        out = np.atleast_1d(_go.first_arrival(self.lens, yf))
         if yf.shape[0] == 1:
             if len(self._tmincache) > 256:
                 self._tmincache.clear()
             self._tmincache[(float(yf[0, 0]), float(yf[0, 1]))] = float(out[0])
         return float(out[0]) if shape == () else out.reshape(shape)
-
-    def _refine_min(self, x1, x2, y1, y2):
-        """Damped Newton iteration for minima of T(x) = |x - y|^2/2 - psi(x) from starts (x1, x2)."""
-        lens = self.lens
-        x1, x2 = np.array(x1, dtype=float), np.array(x2, dtype=float)
-
-        def T(a, b, ya, yb):
-            with np.errstate(all="ignore"):
-                v = 0.5 * ((a - ya) ** 2 + (b - yb) ** 2) - np.real(lens.psi(a, b))
-            return np.where(np.isfinite(v), v, np.inf)
-
-        T0 = T(x1, x2, y1, y2)
-        active = np.isfinite(T0)
-        for _ in range(50):
-            if not active.any():
-                break
-            a, b, ya, yb = x1[active], x2[active], y1[active], y2[active]
-            with np.errstate(all="ignore"):
-                g1, g2 = lens.grad(a, b)
-                G1, G2 = a - ya - g1, b - yb - g2
-                h = 1e-6 * (1.0 + np.hypot(a, b))
-                p1a, p2a = lens.grad(a + h, b)
-                p1b, p2b = lens.grad(a - h, b)
-                q1a, q2a = lens.grad(a, b + h)
-                q1b, q2b = lens.grad(a, b - h)
-                H11 = 1 - (p1a - p1b) / (2 * h)
-                H22 = 1 - (q2a - q2b) / (2 * h)
-                H12 = -0.25 * ((p2a - p2b) + (q1a - q1b)) / h
-                det = H11 * H22 - H12 * H12
-                s1 = (H22 * G1 - H12 * G2) / det
-                s2 = (H11 * G2 - H12 * G1) / det
-            newton = np.isfinite(s1) & np.isfinite(s2) & (det > 0) & (H11 > 0)
-            s1 = np.where(newton, s1, 0.1 * G1)
-            s2 = np.where(newton, s2, 0.1 * G2)
-            Ta = T0[active]
-            lam = np.ones(a.size)
-            na, nb = a - s1, b - s2
-            Tn = T(na, nb, ya, yb)
-            for _ in range(30):                               # backtracking: T must not increase
-                worse = Tn > Ta + 1e-15 * np.abs(Ta)
-                if not worse.any():
-                    break
-                lam = np.where(worse, 0.5 * lam, lam)
-                na, nb = a - lam * s1, b - lam * s2
-                Tn = np.where(worse, T(na, nb, ya, yb), Tn)
-            done = (np.hypot(G1, G2) < 1e-13) | (np.hypot(lam * s1, lam * s2) < 1e-15 * (1 + np.hypot(a, b)))
-            idx = np.nonzero(active)[0]
-            x1[idx], x2[idx], T0[idx] = na, nb, np.minimum(Tn, Ta)
-            active[idx[done]] = False
-        return x1, x2, T(x1, x2, y1, y2)
 
     def _spectrum(self, ws, y=None, interpolate=None):
         ws = np.atleast_1d(np.asarray(ws, dtype=float))
@@ -1435,12 +1387,142 @@ PE_SETTINGS = dict(ngl=24, nlag=24, nufft_eps=1e-9, bw_factor=1.15, bw_margin=20
 
 
 def _err_kw(s, kw):
+    """Settings of the independent solves used by estimate_error (a list of keyword dicts)."""
+    if hasattr(s, "_err_kws"):                      # macro-model solvers (make_solver)
+        return s._err_kws(kw)
     kw2 = dict(kw); kw2["theta_factor"] = 2 * kw.get("theta_factor", 1.0)
     kw3 = dict(kw); kw3["xb_min"] = 1.5 * s.xb0
-    return kw2, kw3
+    return [kw2, kw3]
 
 
-def amplification(w, y, lens, estimate_error=False, return_info=False, **kw):
+# ================================================================== saddle and maximum macro images
+# A lens with an external_shear(gamma1, gamma2, kappa) term has a macro image of type
+#   I   (minimum)  1 - kappa - |gamma| > 0                    -> Solver2D
+#   II  (saddle)   1 - kappa - |gamma| < 0 < 1 - kappa + |gamma| -> MacroSolver2D (solver2d_macro.py)
+#   III (maximum)  1 - kappa + |gamma| < 0                    -> Solver2D through the exact map T -> -T
+# make_solver picks the route; every amplification_* function uses it, so they work for all three.
+_MACRO_KEYS = ("n_gl", "phase_per_panel", "n_lag", "patch_max", "margin", "nufft_eps", "max_nodes", "dense_max")
+
+
+def _macro_module():
+    try:
+        from . import solver2d_macro as m
+    except ImportError:                             # solver2d.py used outside the package
+        import solver2d_macro as m
+    return m
+
+
+def _macro_route(lens):
+    """None for a Type I macro image (or no external shear); else (type, micro, kappa, gamma1, gamma2)."""
+    if not any(t is not None for t in lens._shear_list()):
+        return None
+    micro, k, g1, g2 = lens.macro_split()
+    g = float(np.hypot(g1, g2))
+    if 1 - k - g > 0:
+        return None
+    if micro is not None and micro.q_inf is not None and micro.q_inf > 1e-12:
+        raise ValueError("a saddle or maximum macro image needs the sheet and shear given by external_shear, "
+                         "not inside another lens term")
+    return (3 if 1 - k + g < 0 else 2), micro, k, g1, g2
+
+
+def _negated(lens):
+    """The lens with potential -psi (same singular points)."""
+    neg = Lens(lambda x1, x2: -lens.psi(x1, x2), singular=lens.singular,
+               q_inf=None if lens.q_inf is None else -lens.q_inf)
+    neg._checked = lens._checked
+    return neg
+
+
+class _MappedSolver2D:
+    """Type III macro image (kappa > 1 + |gamma|) through the exact map T -> -T:
+        -T(x; y) = T'(x; -y) - |y|^2,  T' = |x + y|^2/2 - [(2 - kappa)|x|^2 - gamma (x1^2 - x2^2) ...]/2 + psi,
+    a Type I problem (sheet 2 - kappa, shear -gamma, potential -psi, source -y) for Solver2D, and
+        F(w, y) = -exp(i w |y|^2) conj(F'(w, -y)).
+    Same interface as Solver2D (spectrum, map, evaluate, call); all Solver2D keywords apply. The
+    time origin is applied here (first image: the earliest image of the original lens, MacroSolver2D's
+    first_image_delay, from gwlens.solver.geometric)."""
+
+    def __init__(self, micro, y, wmin, wmax, y_radius, kappa, gamma1, gamma2, time_origin, kw):
+        self.y0 = np.asarray(y, dtype=float)
+        lensp = external_shear(-gamma1, -gamma2, 2 - kappa)
+        if micro is not None:
+            lensp = lensp + _negated(micro)
+        self._s = Solver2D(lensp, -self.y0, wmin, wmax, y_radius=y_radius, **dict(kw, time_origin=None))
+        self._geo = _macro_module().MacroSolver2D(micro, self.y0, kappa, gamma1, gamma2, wmax=wmax,
+                                                   y_radius=y_radius, build=False)
+        self.time_origin = time_origin
+        self.macro = self._geo.macro
+        self.info = dict(self._s.info, route="Solver2D through T -> -T (Type III macro image)")
+
+    def _back(self, Fp, w, y1, y2):
+        F = -np.exp(1j * w * (y1 * y1 + y2 * y2)) * np.conj(Fp)
+        F = np.where(w == 0, self._geo.macro_F(np.zeros(1))[0], F)
+        if self.time_origin is None:
+            return F
+        t0 = (self.first_image_delay(np.stack(np.broadcast_arrays(y1, y2), axis=-1))
+              if self.time_origin == "first_image" else self.time_origin)
+        return F * np.exp(-1j * w * t0)
+
+    def spectrum(self, ws, y=None, interpolate=None):
+        ws = np.atleast_1d(np.asarray(ws, dtype=float))
+        y = self.y0 if y is None else np.asarray(y, dtype=float)
+        Fp = self._s.spectrum(ws, -y, interpolate=interpolate)
+        return self._back(Fp, ws, y[0], y[1])
+
+    def map(self, w, y1, y2, **kw):
+        y1, y2 = np.asarray(y1, dtype=float), np.asarray(y2, dtype=float)
+        return self._back(self._s.map(w, -y1, -y2, **kw), float(w), y1, y2)
+
+    def evaluate(self, ws, ys):
+        ws = np.atleast_1d(np.asarray(ws, dtype=float))
+        ys = np.atleast_2d(np.asarray(ys, dtype=float))
+        return self._back(self._s.evaluate(ws, -ys), ws[None, :], ys[:, :1], ys[:, 1:])
+
+    def first_image_delay(self, y):
+        return self._geo.first_image_delay(y)
+
+    def __call__(self, w, y=None):
+        return self.spectrum([w], y)[0]
+
+    def _err_kws(self, kw):
+        kw2 = dict(kw); kw2["theta_factor"] = 2 * kw.get("theta_factor", 1.0)
+        kw3 = dict(kw); kw3["xb_min"] = 1.5 * self._s.xb0
+        return [kw2, kw3]
+
+    def close(self):
+        self._s.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+
+def make_solver(lens, y, wmin, wmax, y_radius=0.0, **kw):
+    """A solver for any macro image type, with the Solver2D interface (spectrum, map, evaluate, call,
+    first_image_delay, close / with). Type I: Solver2D(lens, y, wmin, wmax, y_radius, **kw). Type III:
+    Solver2D through T -> -T (all keywords apply). Type II: solver2d_macro.MacroSolver2D; of the keywords
+    only time_origin and its own (n_gl, phase_per_panel, n_lag, patch_max, margin, nufft_eps, max_nodes,
+    dense_max) apply, the others (interpolate, n_workers, threads, ...) are not used.
+    time_origin='first_image' (default) is the earliest arrival among all images."""
+    route = _macro_route(lens)
+    if route is None:
+        return Solver2D(lens, y, wmin, wmax, y_radius=y_radius, **kw)
+    typ, micro, k, g1, g2 = route
+    kw = dict(kw)
+    t_origin = _time_origin_mode(kw.pop("time_origin", "first_image"))
+    if typ == 3:
+        return _MappedSolver2D(micro, y, wmin, wmax, y_radius, k, g1, g2, t_origin, kw)
+    mkw = {key: kw[key] for key in _MACRO_KEYS if key in kw}
+    return _macro_module().MacroSolver2D(micro, y, k, g1, g2, wmax=wmax, y_radius=y_radius,
+                                         time_origin=t_origin, **mkw)
+
+
+def amplification(w, y, lens, estimate_error=False, return_info=False, geometric="auto", w_switch=None,
+                  geometric_tol=1e-3, geometric_blend=0.0, n_probe=32, **kw):
     """
     F(w, y) for scalars or arrays, with numpy broadcasting. A source position is a pair (y1, y2) in
     the LAST axis of y: y has shape (..., 2), and w broadcasts against y[..., 0]. One solver serves all
@@ -1471,6 +1553,21 @@ def amplification(w, y, lens, estimate_error=False, return_info=False, **kw):
         from a farther split (an estimate of the error, same shape as F).
     return_info : bool, optional
         If True, also returns the solver's info dict.
+    geometric : None, 'auto', 'fixed' or 'only', optional
+        Geometric optics at large w (see gwlens.solver.geometric): wave optics where it is needed, the
+        image sum where it is accurate. None (default): wave optics only. 'auto': GO where it agrees with
+        wave optics to geometric_tol (a switch frequency per source position, or, for one frequency and many
+        positions, the positions where it holds, found with a few wave-optics probes). 'fixed': GO for
+        w >= w_switch. 'only': GO everywhere.
+    w_switch : float, optional
+        'fixed': the switch frequency. 'auto': GO is not used below it.
+    geometric_tol : float, optional
+        Accepted ``|F_wave - F_GO| / sum_j sqrt|mu_j|`` (default 1e-3).
+    geometric_blend : float, optional
+        > 0: wave optics and GO blended smoothly over [w_s, w_s (1 + geometric_blend)] above the switch
+        frequency w_s (default 0: a jump of at most geometric_tol).
+    n_probe : int, optional
+        Initial number of wave-optics probes for one frequency and many positions ('auto'; default 32).
     **kw : dict
         Keyword arguments of Solver2D (see the Solver2D class for available options).
 
@@ -1478,6 +1575,9 @@ def amplification(w, y, lens, estimate_error=False, return_info=False, **kw):
     -------
     F with the broadcast shape of w and y[..., 0] (a complex scalar if w is a scalar and y one
     position); then the error (if estimate_error) and the info dict (if return_info), as a tuple.
+    With geometric on, the error of a GO value is the accepted bound geometric_tol x sum_j sqrt|mu_j|,
+    and info holds 'geometric' (the switch: GO weight per value, switch frequencies or masks, probes) and
+    the info of the last wave-optics solver.
     """
     y = np.asarray(y, dtype=float)
     if y.ndim == 0 or y.shape[-1] != 2:
@@ -1500,6 +1600,18 @@ def amplification(w, y, lens, estimate_error=False, return_info=False, **kw):
 
     if not pos.any():
         return pack(np.ones(wf.size, dtype=complex), np.zeros(wf.size), {})
+    if _go._mode(geometric) is not None:
+        return pack(*_hybrid(lens, wf, yf, kw, estimate_error, return_info, geometric, w_switch, geometric_tol,
+                             geometric_blend, n_probe))
+    return pack(*_wave_pairs(lens, wf, yf, kw, estimate_error, return_info))
+
+
+def _wave_pairs(lens, wf, yf, kw, estimate_error=False, return_info=False):
+    """Wave-optics F at the pairs (wf[i], yf[i]) (wf flat, yf shape (N, 2)) with one solver; the error
+    estimate (or None) and the solver's info dict (or {})."""
+    pos = wf > 0
+    if not pos.any():
+        return np.ones(wf.size, dtype=complex), (np.zeros(wf.size) if estimate_error else None), {}
     wlo, whi = wf[pos].min(), wf[pos].max()
     yu = np.unique(yf[pos], axis=0)
     with _solver_for(lens, wlo, whi, yu, kw) as s:
@@ -1507,12 +1619,34 @@ def amplification(w, y, lens, estimate_error=False, return_info=False, **kw):
         info = dict(s.info, n_eval=s.info.get("n_head_nodes")) if return_info else {}
     E = None
     if estimate_error:
-        kw2, kw3 = _err_kw(s, kw)
         E = np.zeros(wf.size)
-        for k in (kw2, kw3):
+        for k in _err_kw(s, kw):
             with _solver_for(lens, wlo, whi, yu, k) as s2:
                 E = np.maximum(E, np.abs(_evaluate_pairs(s2, wf, yf) - F))
-    return pack(F, E, info)
+    return F, E, info
+
+
+def _hybrid(lens, wf, yf, kw, estimate_error, return_info, geometric, w_switch, tol, blend, n_probe):
+    """F, the error estimate and info at the pairs (wf[i], yf[i]) with the switch to geometric optics
+    (gwlens.solver.geometric.hybrid; the wave optics are _wave_pairs)."""
+    last = {}
+
+    def wave(wq, Yq):
+        F, _, inf = _wave_pairs(lens, np.asarray(wq, dtype=float), np.asarray(Yq, dtype=float).reshape(-1, 2), kw,
+                                return_info=return_info)
+        last["info"] = inf
+        return F
+
+    F, ginfo = _go.hybrid(wf, yf, lens, wave, geometric=geometric, w_switch=w_switch, tol=tol, blend=blend,
+                          time_origin=kw.get("time_origin", "first_image"), n_probe=n_probe)
+    E = None
+    if estimate_error:
+        E = ginfo["bound"].copy()
+        sel = np.isfinite(ginfo["F_wave"])
+        if sel.any():
+            E[sel] = np.maximum(E[sel], _wave_pairs(lens, wf[sel], yf[sel], kw, True)[1])
+    info = dict(last.get("info", {}), geometric=ginfo) if return_info else {}
+    return F, E, info
 
 
 def _solver_for(lens, wmin, wmax, ys, kw):
@@ -1521,9 +1655,9 @@ def _solver_for(lens, wmin, wmax, ys, kw):
     kw = dict(kw)
     r_user = float(kw.pop("y_radius", 0.0))
     if ys.shape[0] == 1:
-        return Solver2D(lens, ys[0], wmin, wmax, y_radius=r_user, **kw)
+        return make_solver(lens, ys[0], wmin, wmax, y_radius=r_user, **kw)
     yc, R = _region_of(ys[:, 0], ys[:, 1])
-    return Solver2D(lens, yc, wmin, wmax, y_radius=max(R, r_user), **kw)
+    return make_solver(lens, yc, wmin, wmax, y_radius=max(R, r_user), **kw)
 
 
 def _evaluate_pairs(s, wf, yf):
@@ -1552,22 +1686,29 @@ def _evaluate_pairs(s, wf, yf):
     return out
 
 
-def amplification_spectrum(ws, y, lens, estimate_error=False, **kw):
+def amplification_spectrum(ws, y, lens, estimate_error=False, geometric=None, w_switch=None, geometric_tol=1e-3,
+                           geometric_blend=0.0, **kw):
     """F at many frequencies for one source position (one grid, one non-uniform FFT): the frequency
-    spectrum of the amplification. Formerly amplification_many."""
+    spectrum of the amplification. Formerly amplification_many.
+    geometric, w_switch, geometric_tol, geometric_blend: geometric optics at large w, as in amplification
+    (default None: wave optics only)."""
     ws = np.atleast_1d(np.asarray(ws, dtype=float))
+    if _go._mode(geometric) is not None:
+        return amplification(ws, np.asarray(y, dtype=float), lens, estimate_error=estimate_error, geometric=geometric,
+                             w_switch=w_switch, geometric_tol=geometric_tol, geometric_blend=geometric_blend, **kw)
     wp = ws[ws > 0]
     if wp.size == 0:
         F = np.ones(ws.size, dtype=complex)
         return (F, np.zeros(ws.size)) if estimate_error else F
-    with Solver2D(lens, y, wp.min(), wp.max(), **kw) as s:
+    with make_solver(lens, y, wp.min(), wp.max(), **kw) as s:
         F = s.spectrum(ws)
     if not estimate_error:
         return F
-    kw2, kw3 = _err_kw(s, kw)
-    F2 = Solver2D(lens, y, wp.min(), wp.max(), **kw2).spectrum(ws)
-    F3 = Solver2D(lens, y, wp.min(), wp.max(), **kw3).spectrum(ws)
-    return F, np.maximum(np.abs(F2 - F), np.abs(F3 - F))
+    E = np.zeros(ws.size)
+    for k in _err_kw(s, kw):
+        with make_solver(lens, y, wp.min(), wp.max(), **k) as s2:
+            E = np.maximum(E, np.abs(s2.spectrum(ws) - F))
+    return F, E
 
 
 def _region_of(y1, y2):
@@ -1577,10 +1718,17 @@ def _region_of(y1, y2):
     return yc, (R * (1 + 1e-9) if R > 1e-12 else 0.0)        # one position: single-source solver
 
 
-def amplification_map(w, y1, y2, lens, **kw):
-    """F at one frequency for many source positions (one grid, one 2D non-uniform FFT)."""
+def amplification_map(w, y1, y2, lens, geometric=None, w_switch=None, geometric_tol=1e-3, n_probe=32, **kw):
+    """F at one frequency for many source positions (one grid, one 2D non-uniform FFT).
+    geometric, w_switch, geometric_tol, n_probe: geometric optics at large w, as in amplification (default None:
+    wave optics only); 'auto' finds the positions where it is accurate with a few wave-optics probes (the
+    positions are taken as points along a track)."""
+    if _go._mode(geometric) is not None:
+        y1, y2 = np.broadcast_arrays(np.asarray(y1, dtype=float), np.asarray(y2, dtype=float))
+        return amplification(float(w), np.stack([y1, y2], axis=-1), lens, geometric=geometric, w_switch=w_switch,
+                             geometric_tol=geometric_tol, n_probe=n_probe, **kw)
     yc, R = _region_of(y1, y2)
-    with Solver2D(lens, yc, w, w, y_radius=R, **kw) as s:
+    with make_solver(lens, yc, w, w, y_radius=R, **kw) as s:
         return s.map(w, y1, y2)
 
 
@@ -1594,7 +1742,7 @@ def amplification_table(ws, ys, lens, **kw):
     if wp.size == 0:
         return np.ones((ys.shape[0], ws.size), dtype=complex)
     yc, R = _region_of(ys[:, 0], ys[:, 1])
-    with Solver2D(lens, yc, wp.min(), wp.max(), y_radius=R, **kw) as s:
+    with make_solver(lens, yc, wp.min(), wp.max(), y_radius=R, **kw) as s:
         return s.evaluate(ws, ys)
 
 

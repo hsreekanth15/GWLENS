@@ -37,17 +37,36 @@ track_angle = np.pi/6       # direction of motion in the lens plane [rad]
 
 #*****************************************#
 [tdfstat]
-starting_gpstime=1000000000
+#*****************************************#
+starting_gpstime=1368975618
 nseg=2
 nod=6
 bandwidth=0.5
 ov=5.0
-detector_list=H1,L1,V1
-psd_dict="{H1:/path,L1:/path}"
-bandnumber=1234
+detectors=H1,L1,V1
+psd-dict={H1:psd/psd_aLIGO_O4high.txt , L1:psd/psd_aLIGO_O4high.txt , V1:psd/psd_aVirgo_O4high.txt }
+band=1234
 output_dir=cwlens
-sun_ephem= #path/to/sun-earthfile.dat
-earth_ephem= #path/to/earth-sunfile.dat
+sun-ephem=sun00-40-DE405.dat
+earth-ephem=earth00-40-DE405.dat
+grid-file = grid.bin
+write_signal= True
+lensing=True
+
+
+#*****************************************#
+[cwsignal]
+#*****************************************#
+
+frequency = 26.4
+spin_down = 0.0
+h0 = 1e-26
+ra = 3.86687548714555
+dec = 0.74835013347064
+wobble_angle=1.5707963267948966
+inclination=2.984905359501588
+polarization=0.61465097870534
+reference_phase=0.11626181938654
 
 #*****************************************#
 [Inference] 

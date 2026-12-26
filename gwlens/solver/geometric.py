@@ -1,25 +1,15 @@
-"""
-The code has vectorised bracketed root finding that works for
-general lens objects in solver1d and solver2d. The image algoritm here is
-tested with lenstronomy and sucessfully found all images.
 
-This code here is used by solver1d and solver2d optionally to switch 
-to Geometric Optics at high frequency if the user requires. Geomrtric Optics
-switching is found to benefit reducing the computational time and saves memory at
-high dimensionless frequency where it is not necessary. Closer to caustics WO's is used
-to avoid potential errors
-
-
-"""
 import warnings
-import numpy as np
-from scipy.optimize import elementwise                 
 
-#The following keywords are used in the solver for switching process
+import numpy as np
+from scipy.optimize import elementwise                 # vectorised bracketed root finding (SciPy >= 1.15)
+
+# keywords of the switch, accepted by solver1d / solver2d amplification, amplification_spectrum,
+# amplification_profile / amplification_map, by the lens models and the fitting factor
 GEOMETRIC_KEYS = ("geometric", "w_switch", "geometric_tol", "geometric_blend", "n_probe")
 
 
-# Options to that determines how GO is used.
+# options
 def _mode(geometric):
     if geometric is None or geometric is False:
         return None
@@ -34,24 +24,17 @@ def _mode(geometric):
 
 
 def _origin(time_origin):
-    """
-    Subtracting the minimum of the arrival time of the first image is made optional in GWLENS.
-    By default the minimum is always subtracted in solver1d and solver2d.
-
-    Time_origin as None, 'first_image' or a float: the solvers' own parser (one definition).
-    """
+    """time_origin as None, 'first_image' or a float: the solvers' own parser (one definition)."""
     try:
         from .solver2d import _time_origin_mode
-    except ImportError:                                
+    except ImportError:                                # used outside the package
         from solver2d import _time_origin_mode
     return _time_origin_mode(time_origin)
 
 
 def pop_options(kw):
-    """
-    Take the switch keywords out of a solver keyword dict kw (in place): dict(geometric, w_switch, tol,
-    blend, n_probe), or None if geometric is off.
-    """
+    """Take the switch keywords out of a solver keyword dict kw (in place): dict(geometric, w_switch, tol,
+    blend, n_probe), or None if geometric is off."""
     geo = {k: kw.pop(k) for k in GEOMETRIC_KEYS if k in kw}
     if _mode(geo.get("geometric")) is None:
         return None
@@ -73,7 +56,7 @@ def _smoothstep(t):
     return t * t * t * (10.0 - 15.0 * t + 6.0 * t * t)
 
 
-#Images
+# ====================================================================== images
 class Images:
     """
     Images of many source positions, flat: image k belongs to source position idx[k].
@@ -81,11 +64,11 @@ class Images:
         T      Fermat potential |x - y|^2 / 2 - psi(x) at the image
         mu     signed magnification 1 / det(Hessian)
         n      Morse index 0, 1/2, 1 (minimum, saddle, maximum)
-        valid  per source position: images found and none on a critical curve (finite mu)
+        valid  per source position: images found, none on a critical curve (finite mu) and no failed root
+               search (a failed root is stored as a NaN image)
     """
 
     def __init__(self, idx, x, T, mu, n, n_src):
-
         self.idx, self.x, self.T, self.mu, self.n = idx, x, T, mu, n
         self.n_src = n_src
         cnt = np.bincount(idx, minlength=n_src)
@@ -94,10 +77,8 @@ class Images:
         self.valid = (cnt > 0) & ~bad
 
     def resolved(self, w, min_phase=10.0):
-        """
-        Valid and, for several images, w x (smallest delay between images) >= min_phase: near a caustic
-        merging images have tiny delays and GO is meaningless there, whatever the mode.
-        """
+        """Valid and, for several images, w x (smallest delay between images) >= min_phase: near a caustic
+        merging images have tiny delays and GO is meaningless there, whatever the mode."""
         lo, _ = self.delays()
         return self.valid & ((self.count == 1) | (float(w) * lo >= min_phase))
 
@@ -107,7 +88,7 @@ class Images:
 
     def t_first(self):
         t = np.full(self.n_src, np.inf)
-        with np.errstate(invalid="ignore"):
+        with np.errstate(invalid="ignore"):             # a failed root's NaN makes its source NaN, on purpose
             np.minimum.at(t, self.idx, self.T)
         return t
 
@@ -143,122 +124,16 @@ class Images:
         return dict(x=self.x[k], T=self.T[k], mu=self.mu[k], n=self.n[k], type=typ)
 
 
-# 1D (axisymmetric)
+# ---------------------------------------------------------------------- 1D (axisymmetric)
 def _d2psi_1d(lens, r, h=1e-5):
-    """
-    Computing the second derivative of the lensing potential
-
-    Parameters
-    ----------
-    lens : object
-        A ``solver1d`` potential (with ``dpsi``) or a ``solver2d`` lens (with
-        ``grad`` and ``singular``). The kind is detected automatically.
-    r : float or array_like
-        ``solver1d`` lens: positions on the lens axis, of any shape (only
-        |x| is used)
-
-    Returns
-    -------
-
-    ndarray
-
-    
-    """
     return (lens.dpsi(r * (1 + h)) - lens.dpsi(r * (1 - h))) / (2 * r * h)
 
 
 def _images_1d(lens, ys, n_grid=1500, r_min=1e-9):
     """
-    Images of an axisymmetric lens for many source positions.
-
-    For an axisymmetric potential psi(r), the images of a source at
-    distance y >= 0 from the lens centre lie on the lens axis, at x = s r
-    with s = +1 (the source's side) or s = -1 (the opposite side), where
-
-        r - psi'(r) = s y.
-
-    Each image gets its Fermat potential, magnification and Morse index:
-
-        T  = (x - y)^2 / 2 - psi(r)
-        lambda_t = 1 - psi'(r) / r,   lambda_r = 1 - psi''(r)
-        mu = 1 / (lambda_t lambda_r)
-        n  = ([lambda_t < 0] + [lambda_r < 0]) / 2
-
-    The search works in four steps:
-
-    1. g(r) = r - psi'(r) is evaluated once on a logarithmic grid of r,
-       shared by every source. The grid's upper end starts at
-       10 (1 + max y) and is multiplied by 10, up to 6 times, until
-       g(r_max) > max y and g is still increasing there, so that every
-       root lies inside the grid.
-    2. For each side s and each source, a sign change of g(r) - s y between
-       neighbouring grid points (or an exact zero at the left point)
-       brackets a root. Sources are processed in chunks, so the
-       (sources x grid) array stays near 2 million elements.
-    3. All brackets are refined at once with
-       ``scipy.optimize.elementwise.find_root`` (Chandrupatla's method).
-    4. Duplicate images (the same root found twice) and images where T is
-       not finite (for example a root on a point mass) are removed.
-
-    Parameters
-    ----------
-    lens : object
-        Axisymmetric lens potential (a ``solver1d`` potential). It must have
-        ``dpsi(r)``, returning psi'(r), and ``real(r)``, returning psi(r);
-        both must accept NumPy arrays.
-    ys : float or array_like
-        Source positions. Any shape; flattened, and only |y| is used.
-    n_grid : int, optional
-        Number of points of the logarithmic r grid used to bracket the
-        roots. Default is 1500.
-    r_min : float, optional
-        Smallest radius searched. Default is 1e-9.
-
-    Returns
-    -------
-    Images
-        The images of all source positions, stored flat. Image k belongs to
-        source ``idx[k]`` (the index in the flattened `ys`), and the images
-        are sorted by source, then by position x. ``x`` is the signed
-        position on the lens axis, with shape (n,). ``mu`` is ``inf`` for an
-        image on a critical curve (|det| <= 1e-12), which marks that source
-        as invalid.
-
-    Warns
-    -----
-    UserWarning
-        If g(r) = r - psi'(r) still does not exceed max y at the largest
-        grid radius after 6 extensions (for example with an external
-        convergence >= 1). Images beyond that radius are not searched.
-
-    See Also
-    --------
-    _d2psi_1d : Finite-difference psi''(r), used for lambda_r.
-    _images_2d : The same search for a general 2D lens.
-    Images : Container returned by this function.
-    images : Public wrapper for one or many source positions.
-
-    Notes
-    -----
-    Two images closer together than the grid spacing (a factor of
-    (r_max / r_min)^(1 / (n_grid - 1)) in r) give no sign change, so they
-    can be missed. This happens only very close to a caustic, where GO is
-    not used anyway.
-
-    Floating-point warnings are suppressed. Grid points where g is not
-    finite never form a bracket.
-
-    Examples
-    --------
-    Point mass, psi = ln r, source at y = 0.3: a saddle inside the Einstein
-    ring on the far side, and a minimum outside it on the source's side.
-
-    >>> lens = solver1d.point_mass(1.0)
-    >>> im = _images_1d(lens, [0.3])
-    >>> im.x, im.mu, im.n
-    (array([-0.8612...,  1.1611...]), array([-1.2224...,  2.2224...]), array([0.5, 0. ]))
-    >>> im.T
-    array([0.8236..., 0.2214...])
+    Images on the lens axis for source positions ys >= 0: x = +r with r - psi'(r) = y and x = -r with
+    r - psi'(r) = -y. Roots are bracketed on a log grid of r (the same for every y) and refined for all brackets
+    at once with scipy.optimize.elementwise.find_root (Chandrupatla's method, vectorised).
     """
     ys = np.abs(np.asarray(ys, dtype=float)).ravel()
     ymax = float(ys.max()) if ys.size else 0.0
@@ -307,12 +182,13 @@ def _images_1d(lens, ys, n_grid=1500, r_min=1e-9):
     idx, x, T, mu, n, ok = idx[order], x[order], T[order], mu[order], n[order], ok[order]
     keep = np.ones(idx.size, bool)
     keep[1:] = ~((idx[1:] == idx[:-1]) & (np.abs(x[1:] - x[:-1]) <= 1e-10 * (1 + np.abs(x[1:]))))
-
-    keep &= np.isfinite(T) | ~ok                           # a root where psi is not finite is no image
+    # a converged root where psi is not finite (e.g. the NFW centre) is no image; a failed root is kept as a
+    # NaN image so that Images marks its source position invalid instead of silently missing an image
+    keep &= np.isfinite(T) | ~ok
     return Images(idx[keep], x[keep], T[keep], mu[keep], n[keep], ys.size)
 
 
-#  2D
+# ---------------------------------------------------------------------- 2D
 def _hessian_2d(lens, x1, x2, h):
     """Hessian of psi by central differences of the (complex-step, exact) gradient."""
     a1, a2 = lens.grad(x1 + h, x2)
@@ -335,11 +211,9 @@ def _dist_singular(S, x1, x2):
 
 
 def _fd_step(S, x1, x2, rel):
-    """
-    Finite-difference step for the Hessian: rel x (distance to the nearest listed singular point, at most
+    """Finite-difference step for the Hessian: rel x (distance to the nearest listed singular point, at most
     1), so it stays well inside the neighbourhood of a point mass; at a listed point itself (an image at the
-    centre of a cored lens, whose centre is listed but not singular) rel.
-    """
+    centre of a cored lens, whose centre is listed but not singular) rel."""
     d = _dist_singular(S, x1, x2)
     return rel * np.where(d > 1e-9, np.minimum(d, 1.0), 1.0)
 
@@ -399,10 +273,7 @@ def _newton_2d(lens, S, x1, x2, y1, y2, iters=60):
 
 
 def _triangles(n1, n2, periodic):
-    """
-    Vertex indices (nt, 3) of the triangles of an n1 x n2 grid (axis 1 periodic if asked).
-    
-    """
+    """Vertex indices (nt, 3) of the triangles of an n1 x n2 grid (axis 1 periodic if asked)."""
     idx = np.arange(n1 * n2).reshape(n1, n2)
     j = np.arange(n2) if periodic else np.arange(n2 - 1)
     j2 = (j + 1) % n2
@@ -535,8 +406,7 @@ def _images_2d(lens, Y, n_cart=241, n_rad=120, n_ang=144):
         Ainv = np.linalg.inv(A)
     except np.linalg.LinAlgError:
         Ainv = np.eye(2)
-    Xm = Y @ Ainv.T                                    
-    # macro image positions (no micro lens)
+    Xm = Y @ Ainv.T                                     # macro image positions (no micro lens)
     # the macro image with the deflection of the other terms: x = A^-1 (y + alpha_micro(x)), by fixed-point
     # iteration from Xm (alpha_micro = grad psi - (I - A) x varies slowly far from the lens: an SIS shifts the
     # macro image by A^-1 times a unit vector, which can be several Einstein radii)
@@ -673,8 +543,8 @@ def first_arrival(lens, y, fallback="grid"):
     t = _images_of(lens, Y).t_first()
     bad = ~np.isfinite(t)
     if bad.any() and fallback == "grid":
-        warnings.warn(f"geometric.first_arrival: no image found or the images root search failed for {int(bad.sum())} source position(s); "
-                      "using the lowest T on a grid")
+        warnings.warn(f"geometric.first_arrival: no image found, or an image's root search failed, for "
+                      f"{int(bad.sum())} source position(s); using the lowest T on a grid")
         t[bad] = _grid_min_T(lens, Y[bad])
     elif bad.any():
         t[bad] = np.nan
@@ -704,77 +574,12 @@ def _grid_min_T(lens, Y):
     return out
 
 
-# critical curves and caustics
+# ====================================================================== critical curves and caustics
 def magnification(lens, x, x2=None):
     """
-    Signed magnification at points of the lens plane.
-
-    Computes mu = 1 / det H, where H = I - Hess(psi) is the Hessian of the
-    Fermat potential T(x) = |x - y|^2 / 2 - psi(x). H does not depend on the
-    source position y, so mu is a property of the lens-plane point alone.
-
-    - For a ``solver1d`` (axisymmetric) lens the points are on the lens
-      axis, and
-
-          det H = (1 - psi'(r) / r) (1 - psi''(r)),   r = |x|.
-
-    - For a ``solver2d`` lens,
-
-          det H = (1 - psi_11)(1 - psi_22) - psi_12^2.
-
-    Parameters
-    ----------
-    lens : object
-        A ``solver1d`` potential (with ``dpsi``) or a ``solver2d`` lens (with
-        ``grad`` and ``singular``). The kind is detected automatically.
-    x : float or array_like
-        ``solver1d`` lens: positions on the lens axis, of any shape (only
-        |x| is used). ``solver2d`` lens: the first coordinate x1.
-    x2 : float or array_like, optional
-        ``solver2d`` lens only: the second coordinate, broadcast against
-        `x`. Ignored for a ``solver1d`` lens.
-
-    Returns
-    -------
-    float or ndarray
-        Signed magnification, with the shape of `x` (1D) or the broadcast
-        shape of `x` and `x2` (2D). Its sign gives the parity: positive at
-        minima and maxima of T (types I and III), negative at saddles
-        (type II). It is ``inf`` where det H is exactly 0 (a critical
-        curve), and NaN where psi or its derivatives are not finite, as at
-        a point mass itself.
-
-    See Also
-    --------
-    _det_2d : det H for a ``solver2d`` lens.
-    _d2psi_1d : Finite-difference psi''(r) for a ``solver1d`` lens.
-    _critical_radii_1d : Radii where det H = 0 for a ``solver1d`` lens.
-    images : Image positions, with their magnifications.
-
-    Notes
-    -----
-    det H comes from finite differences, so on a critical curve it is
-    usually small but not exactly 0. Then mu is very large but finite, with
-    a sign that depends on round-off. Only an exact zero returns ``inf``.
-
-    For a ``solver1d`` lens, x = 0 gives psi'(0) / 0, so the result there
-    is NaN or inf.
-
-    Examples
-    --------
-    Point mass, psi = ln r: det H = 1 - 1/r^4.
-
-    >>> lens = solver1d.point_mass(1.0)
-    >>> magnification(lens, 2.0)                # 1 / (1 - 1/16) = 16/15
-    1.0666...
-    >>> magnification(lens, [0.5, 2.0])         # inside the ring: a saddle, mu < 0
-    array([-0.0666...,  1.0666...])
-
-    With ``lens2d`` a ``solver2d`` point mass of unit Einstein radius at the
-    origin, the same values come from 2D coordinates:
-
-    >>> magnification(lens2d, 2.0, 0.0)
-    1.0666...
+    Signed magnification mu = 1 / det(Hessian of T) at lens-plane points: x (any shape) for a solver1d lens
+    (on the lens axis, |x| used), or x1, x2 (broadcast) for a solver2d lens. inf on a critical curve, NaN
+    where psi is not finite (a point mass itself).
     """
     with np.errstate(all="ignore"):
         if _dim(lens) == 1:
@@ -786,48 +591,8 @@ def magnification(lens, x, x2=None):
 
 
 def _det_2d(lens, x1, x2):
-    """
-    Computes determinant of Hessian of the Fermat Potential
-
-    det H = (1 - psi_11)(1 - psi_22) - psi_12^2 
-
-    Hessian of psi by central differences of the complex-step gradient, with a step well inside the neighbourhood of every singular point.
-    
-    Parameters
-    ----------
-    lens : object
-        A solver2d lens object. It must have ``grad (x1,x2)`` returning the two
-        components of grad psi and accepting NumPy arrays, and ``singular``,
-        a sequence of (x, y) positions of its singular points
-
-    x1,x2 : float or array_like
-        Coordinates of the points where the determinant is computed. Must
-        broadcast against each other
-
-    Returns
-    -------
-
-        float or ndarray
-        det H at each point, with the broadcast shape of `x1` and `x2`.
-
-    See Also
-    --------
-    _hessian_2d : Central differences of the gradient (psi_11, psi_12,
-        psi_22).
-    _fd_step : Difference step adapted to the distance from singular points.
-
-    Notes
-    -----
-    The sign of det H classifies a stationary point of T: negative for a
-    saddle (type II image); positive for a minimum or a maximum (types I and
-    III, told apart by the trace of H). det H = 0 on the critical curves,
-    where mu diverges.
-
-    Floating-point warnings are suppressed. At a singular point, or where
-    the gradient is not finite, the result is NaN or inf; it is not raised
-    as an error.
-    """
-
+    """det(Hessian of T) = (1 - psi_11)(1 - psi_22) - psi_12^2 (Hessian of psi by central differences of the
+    complex-step gradient, with a step well inside the neighbourhood of every singular point)."""
     S = np.array(lens.singular, dtype=float).reshape(-1, 2)
     with np.errstate(all="ignore"):
         hxx, hxy, hyy = _hessian_2d(lens, x1, x2, _fd_step(S, x1, x2, 1e-5))
@@ -835,45 +600,9 @@ def _det_2d(lens, x1, x2):
 
 
 def _critical_radii_1d(lens, r_min=1e-5, r_max=100.0, n=6000):
-    """
-
-    Critical radii of an axisymmetric lens.
-
-    Parameters
-    ----------
-    lens : object
-        Axisymmetric lens potential (a ``solver1d`` potential). It must have
-        a method ``dpsi(r)`` returning psi'(r) that accepts NumPy arrays.
-    r_min : float, optional
-        Smallest radius searched. Default is 1e-5.
-    r_max : float, optional
-        Largest radius searched. Default is 100.
-    n : int, optional
-        Number of points of the logarithmic grid. Default is 6000.
-
-    
-    Returns
-    -------
-    dict of str to ndarray
-        ``{"tangential": r_t, "radial": r_r}``: the critical radii of each
-        kind, in increasing order. An array is empty if there are none in
-        [r_min, r_max].
-
-    Notes
-    -----
-    Only roots inside [r_min, r_max] are found. Two roots closer together
-    than the grid spacing (a factor (r_max / r_min)^(1 / (n - 1)) in r, about
-    0.3 % for the defaults) give no sign change and can be missed, and so
-    can a root where the function touches zero without changing sign.
-
-    The robustness test is a sign test at +-1 % and +-5 % of r_c, so it
-    also drops a genuine root that lies within 5 % of another root.
-
-    Floating-point warnings are suppressed; grid points where a function is
-    not finite never form a bracket.
-
-    
-    """
+    """Axisymmetric lens: tangential critical radii (psi'(r) = r) and radial ones (psi''(r) = 1). A root is
+    kept only if the sign change holds over +-1 % and +-5 % around it (very close to a cusp the finite-
+    difference psi'' is noise, and its spurious sign changes are dropped)."""
     r = np.geomspace(r_min, r_max, n)
     out = {}
     with np.errstate(all="ignore"):
@@ -1040,14 +769,11 @@ def critical_curves(lens, extent=None, center=None, n=401, refine=40, n_circle=7
 
 
 def caustics(lens, **kw):
-    """
-    The caustics alone: a list of (M, 2) arrays (see critical_curves for the keywords).
-    
-    """
+    """The caustics alone: a list of (M, 2) arrays (see critical_curves for the keywords)."""
     return [cc["caustic"] for cc in critical_curves(lens, **kw)]
 
 
-# the GO amplification factor
+# ====================================================================== the GO amplification factor
 def _F_images(w, im, origin, select=None):
     """
     GO F. Either w an array and one source position (spectrum; returns F(w)), or w a number and many source
@@ -1120,7 +846,7 @@ def _switch_frequency(wk, y, sub, wave, mode, w_switch, tol, origin, max_steps=1
     """
     if not sub.valid[0]:
         if mode in ("fixed", "only"):
-            warnings.warn("geometric: no valid images for this source position (on a caustic / Einstein ring?); "
+            warnings.warn("geometric: no valid images for this source position (on a caustic / Einstein ring, or the image search failed?); "
                           "using wave optics")
         return np.inf, None, []
     if mode == "only":
@@ -1138,17 +864,49 @@ def _switch_frequency(wk, y, sub, wave, mode, w_switch, tol, origin, max_steps=1
                           f"(> tol = {tol:.1e}) of the GO amplitude")
         return ws_, e, [(ws_, e)]
     d_lo = float(sub.delays()[0][0])
-    W = max(10.0 / d_lo if d_lo > 0 else 10.0, w_lo, float(w_switch or 0.0))
-    probes = []
-    for _ in range(max_steps):
-        e = _band_error(W, y, sub, wave, origin)
+    # first probe: not below the band, not above its top (two images with a tiny delay - e.g. a source
+    # near a symmetry axis - would otherwise put it far above the requested frequencies)
+    W = min(max(10.0 / d_lo if d_lo > 0 else 10.0, w_lo, float(w_switch or 0.0)), w_hi)
+    probes, ok, cap = [], None, np.inf          # ok: last (W, error) that wave optics could compute
+    for _ in range(max_steps + 12):
+        try:
+            e = _band_error(W, y, sub, wave, origin)
+        except (ValueError, MemoryError) as err:
+            if not _wave_too_large(err):
+                raise
+            cap = min(cap, W)                   # wave optics cannot reach this probe band: back off
+            if ok is None:
+                W *= 0.5
+                continue
+            if cap <= 1.1 * ok[0]:
+                break
+            W = float(np.sqrt(ok[0] * cap))
+            continue
         probes.append((W, e))
+        ok = (W, e)
         if e <= tol:
             return W, e, probes
         if W >= w_hi:
-            break
+            return np.inf, None, probes         # wave optics over the whole band
         W = min(W * min(max(1.5, 1.2 * e / tol), 50.0), w_hi)          # error ~ 1/w: jump towards the switch
+        if W >= cap:                            # do not jump past a known limit of the wave solver
+            if cap <= 1.1 * ok[0]:
+                break
+            W = float(np.sqrt(ok[0] * cap))
+    if ok is not None and np.isfinite(cap):
+        warnings.warn(f"geometric: wave optics cannot reach w ~ {cap:.4g} for this lens (solver node / memory limit); "
+                      f"switching to GO at w = {ok[0]:.4g}, where it differs from wave optics by {ok[1]:.2e} "
+                      f"(> tol = {tol:.1e}) of the GO amplitude (the GO error falls roughly as 1/w above it)")
+        return ok[0], ok[1], probes
+    if ok is None and np.isfinite(cap):
+        raise ValueError(f"geometric: wave optics could not be computed even at w ~ {W:.3g} for this lens")
     return np.inf, None, probes
+
+
+def _wave_too_large(err):
+    """True for the errors a wave-optics solver raises when a problem is too large for it (the saddle-macro
+    solver's node limit, or memory)."""
+    return isinstance(err, MemoryError) or ("max_nodes" in str(err) or "real-plane nodes" in str(err))
 
 
 def _track_order(Y):

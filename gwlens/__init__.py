@@ -9,6 +9,7 @@ __version__= "0.2.2"
 
 from .lens import microlensing
 from .solver import  solver1d,solver2d,geometric
+from .tdfstat import datagen,read_triggers
 
 
 
