@@ -128,7 +128,8 @@ def available_memory_gb():
     return min(lims) if lims else 8.0
 
 
-_SOLVER2D_BYTES_PER_NODE = 60.0              # x _solver2d_nodes (which is ~2x the real count; real: 80-110 B/node)
+_SOLVER2D_BYTES_PER_NODE = 60.0             
+ # x _solver2d_nodes (which is ~2x the real count; real: 80-110 B/node)
 
 
 def _solver2d_nodes(lens, y, wmax):
