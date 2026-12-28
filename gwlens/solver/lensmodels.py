@@ -6,10 +6,11 @@ Until the migration is successful please use these models only for fitting facto
 import numpy as np
 import inspect
 from . import solver1d, solver2d
-from . import geometric as _go          # geometric-optics limit and the switch to it at large w
+from . import geometric as _go          
 
+
+# geometric-optics limit and the switch to it at large w
 TSUN = 4.925490947641267e-06 
-
 # keywords of the switch to geometric optics (see gwlens.solver.geometric), accepted by F_of_w, amplification
 # and profile next to the lens parameters. Off unless geometric is given.
 GEOMETRIC_KEYS = _go.GEOMETRIC_KEYS
@@ -22,11 +23,15 @@ def dimensionless_frequency(f, MLz):
     w = 8 pi G MLz f / c^3, MLz in solar masses (redshifted lens mass), f in Hz.
 
     Parameters:
-    -----------
+    ----------
+    f: array_like
+      Frequency of the gravitational wave source
+    MLz: float
+       Redshifted lensing mass
 
-    
     Returns:
-    w
+    ndarray
+      Returns the dimensionless frequency
     
     """
     return 8.0 * np.pi * TSUN * MLz * np.asarray(f, dtype=float)
@@ -375,6 +380,24 @@ def _sis_shear_lens(kappa, gamma1, gamma2=0.0):
 def _nfw_shear_lens(kappa, gamma1, kappa_s, gamma2=0.0, k=1.0):
     return solver2d.nfw(k=k, psi0=4.0 * kappa_s / k ** 2) + solver2d.external_shear(gamma1, gamma2, kappa)
 
+def _binary_point(q,d):
+    """
+    Binary point lens constructed with two point masss separated with a distance d and 
+    the mass ratio of the binary componnets decided by q.
+
+    Parameters
+    ----------
+    q : mass ratio of binary components (q = m2/m1)
+    d : Separation between two masses
+
+    Returns
+    -------
+    A lens object
+    
+    """
+    m1, m2 = 1 / (1 + q), q / (1 + q)
+    return solver2d.point_mass(m1, (-d / 2, 0)) + solver2d.point_mass(m2, (d / 2, 0))
+
 
 @register("point", lens=_point_lens, dim=1)
 def point(w, y):
@@ -390,12 +413,14 @@ def sis(w, y):
 def cis(w, y, rc):
     return spectrum_1d(w, y, _cis_lens(rc))
 
-
 @register("nfw", defaults={"k": 1.0}, lens=_nfw_lens, dim=1)
 def nfw(w, y, kappa_s, k=1.0):
     # psi0 = 4 kappa_s / k^2 keeps kappa_s the NFW characteristic convergence for any k = xi0 / r_s
     return spectrum_1d(w, y, _nfw_lens(kappa_s, k))
 
+@register("binary_point", lens=_binary_point, dim=2 )
+def binary_point(w,y1,y2,q,d):
+    return spectrum_2d(w,(y1,y2),_binary_point(q,d))
 
 @register("point_shear", defaults={"gamma2": 0.0}, lens=_point_shear_lens, dim=2)
 def point_shear(w, y1, y2, kappa, gamma1, gamma2=0.0):
