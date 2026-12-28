@@ -298,6 +298,12 @@ def nfw(k=1.0, psi0=1.0, x0=(0.0, 0.0)):
         return 0.5 * p * (np.log(v / 2)**2 + np.arccos(1 / v)**2)
     return Lens(f, singular=[(a, b)], q_inf=0.0)
 
+def binary_point(q,d):
+    q,d = float(q), float(d)
+    m1, m2 = 1 / (1 + q), q / (1 + q)
+    binar_point_lens= point_mass(m1, (-d / 2, 0)) + point_mass(m2, (d / 2, 0))
+    return Lens(binar_point_lens,singular=[(-d/2,0),(d/2,0)],q_inf=0.0)
+
 
 def external_shear(gamma1=0.0, gamma2=0.0, kappa=0.0):
     """``psi = kappa |x|^2/2 + [gamma1 (x1^2 - x2^2) + 2 gamma2 x1 x2]/2``."""
