@@ -32,7 +32,7 @@ def get_scaled_fontsizes(fig_width,fig_height, base_figsize=(6, 4),base_fontsize
     }
 
 
-def apply_figure_style(fig_width=7.2,fig_height=5,fontsize=None,usetex=False,dpi=150,ont_family="STIXGeneral",font_scale=1.0,):
+def apply_figure_style(fig_width=7.2,fig_height=5,fontsize=None,usetex=False,dpi=150,font_family="STIXGeneral",font_scale=1.0,):
     """
     Apply consistent publication-quality Matplotlib settings.
     Some of this code is adapted from the LVK lensing group figure style guide in GWTC 4.0 paper
